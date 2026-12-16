@@ -21,6 +21,7 @@ import {
   persistSaveData,
 } from '../../core/saveManager';
 import { SeededRng, getDailySeedInfo } from '../../core/seededRng';
+import { getCorporateRank } from '../../data/corporateLadder';
 import {
   ITEM_BY_ID,
   LEGIT_ITEMS,
@@ -28,9 +29,17 @@ import {
   SEALED_BOX_IDS,
   type ReturnItemSpec,
 } from '../../data/itemCatalog';
+import {
+  type ShiftPerkId,
+  type ShiftPerkSpec,
+  draftThreePerks,
+} from '../../data/shiftPerks';
 import { UPGRADES_CATALOG, getUpgradeCost } from '../../data/upgradesCatalog';
 import { VIP_DILEMMAS, type VipDilemma } from '../../data/vipDilemmas';
-import { type DeskBody, RigidBodyWorld } from '../physics/rigidBodyWorld';
+import { type DeskBody, type ItemRarity, RigidBodyWorld } from '../physics/rigidBodyWorld';
+import { type ActiveBribeOffer, BribeEventController } from '../systems/bribeEventController';
+import { FrenzyDirector } from '../systems/frenzyDirector';
+import { QuestTracker, type ShiftQuest } from '../systems/questTracker';
 import { VfxManager } from '../vfx/vfxManager';
 
 export type GameMode = 'career' | 'daily';
@@ -40,6 +49,7 @@ export type GamePhase =
   | 'PLAYING'
   | 'PAUSED'
   | 'VIP_DILEMMA'
+  | 'PERK_DRAFT'
   | 'SHIFT_RECEIPT';
 
 export type TutorialStep =
@@ -95,6 +105,19 @@ export interface HudSnapshot {
   strikes: number;
   maxStrikes: number;
   shredHeat: number;
+  frenzyGauge: number;
+  frenzyActive: boolean;
+  frenzyTimeRemaining: number;
+  activePerks: Partial<Record<ShiftPerkId, number>>;
+  perkDraftOptions: ShiftPerkSpec[];
+  activeBribe: ActiveBribeOffer | null;
+  shredderLocked: boolean;
+  shredderLockRemaining: number;
+  quests: ShiftQuest[];
+  inTheZone: boolean;
+  overflowTimer: number;
+  bellHeat: number;
+  corporateRankLevel: number;
   activeItem: ActiveInspectionInfo | null;
   pendingVip: VipDilemma | null;
   receipt: ShiftReceiptSummary | null;
@@ -177,6 +200,25 @@ export class ReturnDeniedEngine {
   private magnetCooldown = 0;
   private magnetX = WORLD_WIDTH * 0.5;
   private magnetBeamTarget: DeskBody | null = null;
+
+  // Compulsion engine directors & states
+  private frenzy = new FrenzyDirector();
+  private bribeCtrl = new BribeEventController();
+  private questTracker = new QuestTracker();
+  private activePerks: Partial<Record<ShiftPerkId, number>> = {};
+  private perkDraftOptions: ShiftPerkSpec[] = [];
+  private nextPerkDraftTime = 56;
+  private shadyInsuranceUsed = false;
+
+  // Multi-slice, Bell spam, Overflow Desk Phone & Trophy shelf bounce
+  private recentSlices: number[] = [];
+  private bellTapTimes: number[] = [];
+  private bellHeat = 0;
+  private overflowTimer = 0;
+  private phoneRingCooldown = 0;
+  private sweepBarX = -120;
+  private trophyBounce: Record<string, number> = {};
+  private dollEyeFlashTimer = 0;
 
   // Pointer & gesture state
   private activePointerId: number | null = null;
@@ -277,6 +319,20 @@ export class ReturnDeniedEngine {
     this.shredHeat = 0;
     this.bogdownTimer = 0;
     this.inspectedBodyUid = null;
+
+    // Reset Compulsion Engine systems for a fresh shift
+    this.frenzy.reset();
+    this.bribeCtrl.reset(mode === 'daily' ? 42 : 48);
+    this.questTracker.resetForShift(() => this.rng.next());
+    this.activePerks = {};
+    this.perkDraftOptions = [];
+    this.nextPerkDraftTime = mode === 'daily' ? DAILY_RUSH_SECONDS * 0.5 : 32;
+    this.shadyInsuranceUsed = false;
+    this.recentSlices = [];
+    this.bellTapTimes = [];
+    this.bellHeat = 0;
+    this.overflowTimer = 0;
+    this.sweepBarX = -120;
 
     // Launch guided 2-box interactive onboarding automatically for brand-new players on Career Shift 1!
     if (mode === 'career' && this.save.shiftNumber === 1 && this.save.totalProcessed < 2) {
@@ -390,11 +446,103 @@ export class ReturnDeniedEngine {
     this.sound.unlock();
     this.sound.playServiceBell();
     this.shakeAmp = Math.max(this.shakeAmp, 4);
-    if (this.phase === 'PLAYING' && this.world.bodies.length < 7) {
-      this.spawnNextParcel(false);
-      this.vfx.spawnCallout('RUSH ORDER!', WORLD_WIDTH * 0.5, 290, PALETTE.hazardYellow, {
-        scale: 0.9,
+    if (this.phase !== 'PLAYING') return;
+
+    const now = this.elapsed;
+    this.bellTapTimes.push(now);
+    this.bellTapTimes = this.bellTapTimes.filter((t) => now - t <= 3.5);
+    this.bellHeat = Math.min(1, this.bellTapTimes.length / 5);
+
+    if (this.bellTapTimes.length >= 5) {
+      // Impatient Brass Bell Spam! Rapid-fire 3-box wave!
+      this.bellTapTimes = [];
+      this.bellHeat = 1;
+      for (let i = 0; i < 3; i++) {
+        if (this.world.bodies.length < 10) {
+          this.spawnNextParcel(false);
+        }
+      }
+      this.shakeAmp = Math.max(this.shakeAmp, 10);
+      this.vfx.spawnCallout('ALRIGHT, ALRIGHT, CALM DOWN!', WORLD_WIDTH * 0.5, 290, PALETTE.shredRed, {
+        subtext: 'TRIPLE RUSH DROP!',
+        starburst: true,
+        fontSize: 24,
       });
+      this.emitHud();
+      return;
+    }
+
+    if (this.world.bodies.length < 9) {
+      this.spawnNextParcel(false);
+      // Instant +$10 Rush Tip
+      this.shiftEarnings += 10;
+      this.save = { ...this.save, cash: this.save.cash + 10 };
+      persistSaveData(this.save);
+      this.vfx.spawnCallout('+$10 RUSH TIP', WORLD_WIDTH * 0.5, 286, PALETTE.hazardYellow, {
+        fontSize: 22,
+      });
+      this.emitHud();
+    }
+  }
+
+  pickShiftPerk(perkId: ShiftPerkId): void {
+    if (this.phase !== 'PERK_DRAFT') return;
+    this.sound.unlock();
+    this.sound.playStickyNoteSlap();
+    this.activePerks = {
+      ...this.activePerks,
+      [perkId]: (this.activePerks[perkId] ?? 0) + 1,
+    };
+    const chosen = this.perkDraftOptions.find((p) => p.id === perkId);
+    this.perkDraftOptions = [];
+    this.phase = 'PLAYING';
+    if (chosen) {
+      this.vfx.spawnCallout(chosen.shortTag, WORLD_WIDTH * 0.5, 430, PALETTE.hazardYellow, {
+        subtext: `${chosen.name.toUpperCase()} ACTIVE!`,
+        starburst: true,
+        fontSize: 30,
+      });
+    }
+    this.emitHud();
+  }
+
+  acceptActiveBribe(): void {
+    const offer = this.bribeCtrl.activeOffer;
+    if (!offer || this.phase !== 'PLAYING') return;
+    const crate = this.world.bodies.find((b) => b.uid === offer.bodyUid);
+    this.sound.unlock();
+    this.sound.playStampSlam('refund');
+    const amount = this.bribeCtrl.acceptDirtyCash();
+    if (crate) {
+      crate.isBribeCrate = false;
+      crate.state = 'refunding';
+      crate.vx = 0;
+      crate.vy = 0;
+      // Mark special so handleCompleteRefund knows it was an accepted bribe
+      crate.customExcuse = '__BRIBE_ACCEPTED__';
+      this.handleEnterRefund(crate);
+    }
+    this.shiftEarnings += amount;
+    this.save = { ...this.save, cash: this.save.cash + amount };
+    persistSaveData(this.save);
+    this.vfx.spawnCoinFountain(WORLD_WIDTH * 0.5, 460, 14);
+    this.vfx.spawnCallout(`+$${amount} DIRTY CASH`, WORLD_WIDTH * 0.5, 410, PALETTE.hazardYellow, {
+      subtext: 'POCKETED UNDER THE TABLE...',
+      starburst: true,
+      fontSize: 30,
+    });
+    this.emitHud();
+  }
+
+  sliceActiveBribe(): void {
+    const offer = this.bribeCtrl.activeOffer;
+    if (!offer || this.phase !== 'PLAYING') return;
+    const crate = this.world.bodies.find((b) => b.uid === offer.bodyUid);
+    if (crate && crate.state === 'sealed') {
+      this.sliceBody(crate, -0.4);
+    } else {
+      this.bribeCtrl.dismissOffer();
+      this.emitHud();
     }
   }
 
@@ -520,23 +668,31 @@ export class ReturnDeniedEngine {
     this.sound.playStampSlam(choice);
 
     const reward = choice === 'refund' ? vip.refundReward : vip.shredReward;
-    this.shiftEarnings += reward;
+    const hushLevel = this.activePerks.vip_hush_money ?? 0;
+    const hushBonus = choice === 'shred' && hushLevel > 0 ? 150 * hushLevel : 0;
+    const totalVip = reward + hushBonus;
+    this.shiftEarnings += totalVip;
     this.itemsProcessed += 1;
     this.vipVerdicts += 1;
     if (choice === 'refund') {
       this.legitRefunded += 1;
-      this.sound.playRefundChime(this.combo + 2);
+      this.sound.playPentatonicPayout(this.combo + 2, 1);
       this.refundFlash = 1;
     } else {
       this.scamsShredded += 1;
       this.sound.playShredCrunch(4.5, false);
       this.shredFlash = 1;
+      if (hushBonus > 0) {
+        this.vfx.spawnCoinFountain(WORLD_WIDTH * 0.5, 520, 12);
+      }
     }
 
     this.save = {
       ...this.save,
-      cash: this.save.cash + reward,
+      cash: this.save.cash + totalVip,
       totalProcessed: this.save.totalProcessed + 1,
+      lifetimeShreddedValue:
+        this.save.lifetimeShreddedValue + (choice === 'shred' ? totalVip : 0),
       discoveredItems: this.save.discoveredItems.includes(vip.itemId)
         ? this.save.discoveredItems
         : [...this.save.discoveredItems, vip.itemId],
@@ -550,16 +706,20 @@ export class ReturnDeniedEngine {
     this.highlights.unshift({
       name: `VIP: ${vip.customerName}`,
       action: choice === 'refund' ? 'REFUNDED' : 'SHREDDED',
-      delta: reward,
+      delta: totalVip,
     });
     if (this.highlights.length > 6) this.highlights.pop();
 
     this.vfx.spawnCallout(
-      `+$${reward}`,
+      `+$${totalVip}`,
       WORLD_WIDTH * 0.5,
       460,
       choice === 'refund' ? PALETTE.refundGreen : PALETTE.hazardYellow,
-      { subtext: 'VIP VERDICT', starburst: true, scale: 1.15 }
+      {
+        subtext: hushBonus > 0 ? `VIP + $${hushBonus} HUSH MONEY!` : 'VIP VERDICT',
+        starburst: true,
+        fontSize: 34,
+      }
     );
     this.shakeAmp = Math.max(this.shakeAmp, 9);
   }
@@ -577,13 +737,23 @@ export class ReturnDeniedEngine {
   private update(dt: number): void {
     this.elapsed += dt;
 
-    // Decay screen flashes, camera shake & fluorescent dip
+    // Decay screen flashes, camera shake, bell heat, trophy bounces & sweep bar
     this.refundFlash = Math.max(0, this.refundFlash - dt * 3.5);
     this.shredFlash = Math.max(0, this.shredFlash - dt * 3.0);
     this.lightDipTimer = Math.max(0, this.lightDipTimer - dt);
     this.bogdownTimer = Math.max(0, this.bogdownTimer - dt);
     this.shakeAmp = Math.max(0, this.shakeAmp - dt * 32);
     this.springAnim = Math.max(0, this.springAnim - dt * 4.5);
+    this.bellHeat = Math.max(0, this.bellHeat - dt * 0.28);
+    this.dollEyeFlashTimer = Math.max(0, this.dollEyeFlashTimer - dt);
+    if (this.sweepBarX > -100) {
+      this.sweepBarX += dt * 1150;
+      if (this.sweepBarX > WORLD_WIDTH + 90) this.sweepBarX = -120;
+    }
+    for (const key of Object.keys(this.trophyBounce)) {
+      this.trophyBounce[key] = Math.max(0, this.trophyBounce[key] - dt * 3.4);
+      if (this.trophyBounce[key] <= 0) delete this.trophyBounce[key];
+    }
     if (this.xrayBeacon.timer > 0) {
       this.xrayBeacon.timer = Math.max(0, this.xrayBeacon.timer - dt);
       if (this.xrayBeacon.timer === 0) this.xrayBeacon.state = 'idle';
@@ -599,13 +769,18 @@ export class ReturnDeniedEngine {
       if (this.swipeTrail[i].life <= 0) this.swipeTrail.splice(i, 1);
     }
 
-    // Pause simulation during modal overlays (except dust motes for living world!)
-    if (this.phase === 'PAUSED' || this.phase === 'VIP_DILEMMA' || this.phase === 'SHIFT_RECEIPT') {
+    // Pause simulation during modal overlays (except ambient dust motes!)
+    if (
+      this.phase === 'PAUSED' ||
+      this.phase === 'VIP_DILEMMA' ||
+      this.phase === 'PERK_DRAFT' ||
+      this.phase === 'SHIFT_RECEIPT'
+    ) {
       this.vfx.update(dt * 0.35, WORLD_WIDTH, WORLD_HEIGHT, 0);
       return;
     }
 
-    // Brief 30-75ms hitstop freeze on heavy impacts
+    // Brief 25-75ms hitstop freeze on heavy / jackpot impacts
     if (this.hitstopTimer > 0) {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
       this.vfx.update(dt * 0.25, WORLD_WIDTH, WORLD_HEIGHT, this.shredHeat);
@@ -614,23 +789,42 @@ export class ReturnDeniedEngine {
 
     const turboLvl = this.mode === 'daily' ? 1 : this.save.upgrades.turbo_belt;
     const shredLvl = this.mode === 'daily' ? 1 : this.save.upgrades.shredder_overdrive;
+    const frenzySpeedBoost = this.frenzy.active ? 2.6 : 1;
     const conveyorSpeed =
       PHYSICS.baseConveyorSpeed *
       (1 + turboLvl * 0.16) *
-      (this.phase === 'PLAYING' ? 1 + (this.save.shiftNumber - 1) * 0.05 : 0.9);
+      (this.phase === 'PLAYING' ? 1 + (this.save.shiftNumber - 1) * 0.05 : 0.9) *
+      frenzySpeedBoost;
     const shredderSpeedMult =
-      (this.bogdownTimer > 0 && shredLvl < 2 ? 0.36 : 1) * (1 + shredLvl * 0.25);
+      (this.bogdownTimer > 0 && shredLvl < 2 && !this.frenzy.active ? 0.36 : 1) *
+      (1 + shredLvl * 0.25) *
+      (this.frenzy.active ? 1.65 : 1);
 
     this.beltOffset = (this.beltOffset + conveyorSpeed * dt) % 36;
-    this.teethPhase += dt * (this.bogdownTimer > 0 && shredLvl < 2 ? 2.4 : 8.5 + shredLvl * 2.5);
-    this.shredHeat = Math.max(0, this.shredHeat - dt * 0.12);
+    this.teethPhase +=
+      dt *
+      (this.bribeCtrl.isShredderLocked()
+        ? 0
+        : this.bogdownTimer > 0 && shredLvl < 2 && !this.frenzy.active
+          ? 2.4
+          : (8.5 + shredLvl * 2.5) * (this.frenzy.active ? 1.8 : 1));
+    this.shredHeat = Math.max(this.frenzy.gauge / 100, this.shredHeat - dt * 0.14);
 
     // Fixed-timestep 120Hz rigid-body physics accumulator
     this.physicsAccum += dt;
     let substeps = 0;
+    const stepOpts = {
+      conveyorSpeed,
+      shredderSpeedMult,
+      shredderVortexLevel: this.activePerks.shredder_vortex ?? 0,
+      pinballActive: (this.activePerks.pinball_loss_prevention ?? 0) > 0,
+      shredderLocked: this.bribeCtrl.isShredderLocked(),
+      frenzyActive: this.frenzy.active,
+    };
     while (this.physicsAccum >= FIXED_DT && substeps < MAX_SUBSTEPS) {
-      this.world.step(FIXED_DT, conveyorSpeed, shredderSpeedMult, {
+      this.world.step(FIXED_DT, stepOpts, {
         onCollision: (a, b, impactSpeed) => this.handleCollision(a, b, impactSpeed),
+        onWallBounce: (body, impactSpeed, wall) => this.handleWallBounce(body, impactSpeed, wall),
         onEnterShredder: (body) => this.handleEnterShredder(body),
         onEnterRefund: (body) => this.handleEnterRefund(body),
         onCompleteShred: (body) => this.handleCompleteShred(body),
@@ -641,17 +835,37 @@ export class ReturnDeniedEngine {
       substeps++;
     }
 
+    // Explosive Alarm Clocks (Perk #8 or Chaos Trap fuse)
+    if (this.phase === 'PLAYING') {
+      const explosiveLvl = this.activePerks.explosive_alarm_clocks ?? 0;
+      const toDetonate: DeskBody[] = [];
+      for (const b of this.world.bodies) {
+        if (b.state !== 'revealed' || b.spec.id !== 'alarm_clock') continue;
+        if (b.alarmFuse < 0 && explosiveLvl > 0) {
+          b.alarmFuse = 3.0;
+        }
+        if (b.alarmFuse > 0) {
+          b.alarmFuse -= dt;
+          if (b.alarmFuse <= 0) {
+            toDetonate.push(b);
+          }
+        }
+      }
+      for (const clockBody of toDetonate) {
+        this.detonateAlarmClock(clockBody);
+      }
+    }
+
     // Contraptions (active in Playing + subtle demo in Title Attract Mode!)
     this.updateContraptions(dt);
 
     // VFX & ambient dust motes
     this.vfx.update(dt, WORLD_WIDTH, WORLD_HEIGHT, this.shredHeat);
 
-    // Spawner & shift timer
+    // Spawner, Frenzy, Bribes, Overflow Phone & Shift Timer
     if (this.phase === 'TITLE_MENU') {
       this.updateAttractMode(dt);
     } else if (this.phase === 'PLAYING') {
-      // During the 2-box interactive onboarding tutorial, pause countdown and hold spawner so new players learn stress-free!
       if (this.tutorialStep !== 'none') {
         if (this.world.bodies.length === 0) {
           if (this.tutorialStep === 'slice_legit' || this.tutorialStep === 'refund_legit') {
@@ -663,26 +877,116 @@ export class ReturnDeniedEngine {
       } else {
         this.timeRemaining = Math.max(0, this.timeRemaining - dt);
 
-        // Trigger VIP dilemma mid-shift
+        // 1. Black Friday Frenzy gauge tick & 12s finisher
+        const unsortedBodies = this.world.bodies.filter(
+          (b) => b.state === 'sealed' || b.state === 'revealed'
+        );
+        const frenzyRes = this.frenzy.update(dt);
+        if (frenzyRes.finished) {
+          this.triggerFrenzyFinisher(frenzyRes.finishedPayout);
+        }
+
+        // 2. Shady Bribe Envelope & Surprise Audit tick
+        const bribeTick = this.bribeCtrl.update(dt, () => this.rng.next());
+        if (
+          bribeTick.shouldSpawnBribe &&
+          !this.frenzy.active &&
+          this.timeRemaining > 14 &&
+          this.world.bodies.length < 7
+        ) {
+          this.spawnBribeCrate();
+        }
+        if (bribeTick.audit.auditResolved && bribeTick.audit.caught) {
+          if (bribeTick.audit.penalty > 0) {
+            this.shiftEarnings = Math.max(0, this.shiftEarnings - bribeTick.audit.penalty);
+            this.save = {
+              ...this.save,
+              cash: Math.max(0, this.save.cash - bribeTick.audit.penalty),
+            };
+            persistSaveData(this.save);
+          }
+          this.sound.playWrongBuzzer();
+          this.sound.playDeskPhoneRing();
+          this.shakeAmp = Math.max(this.shakeAmp, 11);
+          this.vfx.spawnCallout('SURPRISE AUDIT!', WORLD_WIDTH * 0.5, 360, PALETTE.shredRed, {
+            subtext: `FINED -$${bribeTick.audit.penalty} · SHREDDER LOCKED 4s!`,
+            starburst: true,
+            fontSize: 30,
+          });
+          this.emitHud();
+        }
+
+        // 3. Near-Miss Adrenaline: Conveyor Overflow Desk Phone (7+ unsorted items)
+        if (unsortedBodies.length >= 7 && !this.frenzy.active) {
+          this.overflowTimer += dt;
+          this.phoneRingCooldown -= dt;
+          if (this.phoneRingCooldown <= 0) {
+            this.sound.playDeskPhoneRing();
+            this.phoneRingCooldown = 0.85;
+          }
+          if (this.overflowTimer >= 3.5) {
+            this.triggerOverflowSweep();
+          }
+        } else if (this.overflowTimer > 0) {
+          if (unsortedBodies.length < 5) {
+            // Clutch Save if player cleared the belt with < 1.0s left on the phone!
+            if (this.overflowTimer >= 2.5) {
+              this.hitstopTimer = 0.025;
+              this.shiftEarnings += 250;
+              this.save = { ...this.save, cash: this.save.cash + 250 };
+              persistSaveData(this.save);
+              this.addFrenzyHeat(25);
+              this.recordQuest('clutch_save', 1);
+              this.sound.playPentatonicPayout(9, 2);
+              this.vfx.spawnCoinFountain(WORLD_WIDTH * 0.5, 320, 14);
+              this.vfx.spawnCallout('CLUTCH SAVE! +$250', WORLD_WIDTH * 0.5, 300, PALETTE.hazardYellow, {
+                subtext: '+25% FRENZY HEAT!',
+                starburst: true,
+                fontSize: 32,
+              });
+            }
+            this.overflowTimer = 0;
+            this.phoneRingCooldown = 0;
+          } else {
+            this.overflowTimer = Math.max(0, this.overflowTimer - dt * 0.6);
+          }
+        }
+
+        // 4. Mid-shift 3-Sticky-Note Roguelite Perk Draft
+        if (
+          this.timeRemaining <= this.nextPerkDraftTime &&
+          this.timeRemaining > 18 &&
+          !this.pendingVip &&
+          !this.bribeCtrl.activeOffer &&
+          !this.frenzy.active
+        ) {
+          this.triggerPerkDraft();
+          return;
+        }
+
+        // 5. VIP dilemma mid-shift
         if (
           this.timeRemaining <= this.nextVipTime &&
           this.timeRemaining > 12 &&
-          !this.pendingVip
+          !this.pendingVip &&
+          !this.bribeCtrl.activeOffer &&
+          !this.frenzy.active
         ) {
           this.triggerVipDilemma();
           return;
         }
 
-        // Dynamic parcel spawn cadence
+        // 6. Dynamic parcel spawn cadence (faster + golden scams during Frenzy!)
         this.spawnTimer -= dt;
-        const maxActive = Math.min(8, 5 + Math.floor(this.save.shiftNumber / 2));
+        const maxActive = this.frenzy.active
+          ? 10
+          : Math.min(8, 5 + Math.floor(this.save.shiftNumber / 2));
         if (this.spawnTimer <= 0 && this.world.bodies.length < maxActive) {
           this.spawnNextParcel(false);
-          const baseInterval = Math.max(
-            1.35,
-            2.75 - (this.save.shiftNumber - 1) * 0.14 - turboLvl * 0.15
-          );
-          this.spawnTimer = baseInterval * this.rng.range(0.85, 1.15);
+          const baseInterval = this.frenzy.active
+            ? 0.52
+            : Math.max(1.3, 2.7 - (this.save.shiftNumber - 1) * 0.14 - turboLvl * 0.15);
+          this.spawnTimer = baseInterval * this.rng.range(0.82, 1.12);
         }
 
         if (this.timeRemaining <= 0) {
@@ -698,6 +1002,38 @@ export class ReturnDeniedEngine {
       this.hudSyncTimer = 0;
       this.emitHud();
     }
+  }
+
+  private rollItemRarity(): ItemRarity {
+    const feverLvl = this.activePerks.golden_tape_fever ?? 0;
+    const goldChance = 0.03 + feverLvl * 0.06;
+    const foilChance = 0.09 + feverLvl * 0.19;
+    const r = this.rng.next();
+    if (r < goldChance) return 'solid_gold';
+    if (r < goldChance + foilChance) return 'cursed_foil';
+    return 'standard';
+  }
+
+  private spawnBribeCrate(): void {
+    const spec = this.rng.pick(SCAM_ITEMS);
+    const y = ZONES.conveyor.y + ZONES.conveyor.h * 0.5;
+    const body = this.world.spawnPackage('box_duct_tape', spec, ZONES.conveyor.x + 165, y, {
+      revealed: false,
+      isBribeCrate: true,
+      rarity: 'cursed_foil',
+      customCustomerName: 'Shady Courier',
+      customExcuse: '"Do NOT open this. Sign it & pocket $400."',
+    });
+    body.vx = 18;
+    body.vy = 0;
+    this.bribeCtrl.openOffer(body.uid, () => this.rng.next());
+    this.sound.playStickyNoteSlap();
+    this.vfx.spawnCallout('SHADY BRIBE!', body.x, body.y - 46, PALETTE.hazardYellow, {
+      subtext: 'TAKE $400 OR SLICE OPEN!',
+      starburst: true,
+      fontSize: 26,
+    });
+    this.emitHud();
   }
 
   private seedAttractDesk(): void {
@@ -719,10 +1055,9 @@ export class ReturnDeniedEngine {
       this.spawnAttractParcel(128, 376 + (Math.random() - 0.5) * 40, false);
       this.attractTimer = 2.4;
     }
-    // Auto-slice boxes near mid-belt and flick them for lively background motion
     for (const b of this.world.bodies) {
       if (b.state === 'sealed' && b.x > 295) {
-        this.world.revealBody(b);
+        this.world.revealBody(b, this.elapsed);
         this.vfx.spawnBoxSliceBurst(b.x, b.y, -0.35);
       } else if (b.state === 'revealed' && b.x > 360 && b.y < 460) {
         const dir = b.spec.verdict === 'refund' ? -1 : 1;
@@ -736,6 +1071,7 @@ export class ReturnDeniedEngine {
     let spec: ReturnItemSpec;
     let customCustomerName: string | undefined;
     let customExcuse: string | undefined;
+    let rarity: ItemRarity = this.rollItemRarity();
 
     if (this.pendingCustomReturn) {
       const custom = this.pendingCustomReturn;
@@ -743,16 +1079,22 @@ export class ReturnDeniedEngine {
       spec = ITEM_BY_ID[custom.itemId] ?? this.rng.pick(SCAM_ITEMS);
       customCustomerName = custom.customerName;
       customExcuse = custom.excuse;
+    } else if (this.frenzy.active) {
+      // Black Friday Frenzy: rapid Golden-Taped Scams & Pinball Raccoons!
+      spec =
+        this.rng.next() < 0.25
+          ? ITEM_BY_ID.live_raccoon ?? this.rng.pick(SCAM_ITEMS)
+          : this.rng.pick(SCAM_ITEMS);
+      rarity = this.rng.next() < 0.22 ? 'solid_gold' : 'cursed_foil';
     } else if (firstOfShift) {
       spec = this.rng.pick(SCAM_ITEMS);
     } else {
-      // Balanced mix (~38% legit refunds, ~62% scams/cursed/hazards)
       const isLegit = this.rng.next() < 0.38;
       spec = isLegit ? this.rng.pick(LEGIT_ITEMS) : this.rng.pick(SCAM_ITEMS);
     }
 
     const boxId =
-      spec.mass >= 5
+      spec.mass >= 5 || this.frenzy.active
         ? 'box_duct_tape'
         : spec.material === 'glass' || spec.material === 'ceramic'
           ? 'box_fragile'
@@ -761,10 +1103,11 @@ export class ReturnDeniedEngine {
     const y = ZONES.conveyor.y + 42 + this.rng.range(0, ZONES.conveyor.h - 84);
     const body = this.world.spawnPackage(boxId, spec, ZONES.conveyor.x + 26, y, {
       revealed: false,
+      rarity,
       customCustomerName,
       customExcuse,
     });
-    body.vx = 95;
+    body.vx = this.frenzy.active ? 190 : 95;
   }
 
   private updateContraptions(dt: number): void {
@@ -864,13 +1207,131 @@ export class ReturnDeniedEngine {
     }
   }
 
-  private sliceBody(body: DeskBody, sliceAngle: number): void {
+  private sliceBody(body: DeskBody, sliceAngle: number, isChainArc = false): void {
     if (body.state !== 'sealed') return;
-    this.world.revealBody(body);
+    const wasBribe = body.isBribeCrate;
+    const wasDuctTape = body.boxSpriteId === 'box_duct_tape';
+
+    this.world.revealBody(body, this.elapsed);
     this.inspectedBodyUid = body.uid;
     this.sound.playTapeSlice();
     this.vfx.spawnBoxSliceBurst(body.x, body.y, sliceAngle);
     this.shakeAmp = Math.max(this.shakeAmp, 5);
+
+    // Track multi-slice bursts within 0.65s
+    this.recentSlices.push(this.elapsed);
+    this.recentSlices = this.recentSlices.filter((t) => this.elapsed - t <= 0.65);
+    if (this.recentSlices.length >= 2) {
+      this.addFrenzyHeat(15);
+      this.recordQuest('multi_slice', 1);
+      if (this.recentSlices.length === 2) {
+        this.vfx.spawnCallout('MULTI-SLICE!', body.x, body.y - 48, '#38BDF8', {
+          subtext: '+15% FRENZY HEAT',
+          fontSize: 24,
+        });
+      }
+    }
+
+    // Shady Bribe Crate sliced open anyway! 50% Jackpot Contraband vs 50% Chaos Trap
+    if (wasBribe) {
+      this.bribeCtrl.dismissOffer();
+      if (this.rng.next() < 0.5) {
+        body.spec = ITEM_BY_ID.diamond_ring ?? LEGIT_ITEMS[0];
+        body.rarity = 'solid_gold';
+        this.sound.playGoldFanfare();
+        this.vfx.spawnCoinFountain(body.x, body.y, 18);
+        this.vfx.spawnCallout('JACKPOT CONTRABAND!', body.x, body.y - 42, PALETTE.hazardYellow, {
+          subtext: 'SOLID GOLD $1,200 VALUE!',
+          starburst: true,
+          fontSize: 28,
+        });
+      } else {
+        // Chaos Trap: 2 panicked Raccoons + 1 Alarm Clock!
+        body.spec = ITEM_BY_ID.alarm_clock ?? SCAM_ITEMS[0];
+        body.alarmFuse = 3.0;
+        const raccoon = ITEM_BY_ID.live_raccoon ?? SCAM_ITEMS[0];
+        for (let i = 0; i < 2; i++) {
+          const r = this.world.spawnPackage('box_duct_tape', raccoon, body.x + (i === 0 ? -36 : 36), body.y + 18, {
+            revealed: true,
+          });
+          r.revealedAt = this.elapsed;
+          r.vx = (i === 0 ? -1 : 1) * 260;
+          r.vy = -120;
+        }
+        this.sound.playQuirk('raccoon_scamper');
+        this.vfx.spawnCallout('CHAOS TRAP!', body.x, body.y - 42, PALETTE.shredRed, {
+          subtext: '2 RACCOONS + ALARM CLOCK!',
+          starburst: true,
+          fontSize: 28,
+        });
+      }
+    } else {
+      // Rarity unboxing audio & permanent Gold Collection unlock
+      if (body.rarity === 'solid_gold') {
+        this.sound.playGoldFanfare();
+        this.vfx.spawnCoinFountain(body.x, body.y, 10);
+        this.vfx.spawnCallout('SOLID GOLD LEGEND!', body.x, body.y - 46, PALETTE.hazardYellow, {
+          subtext: '6.0x PAYOUT!',
+          starburst: true,
+          fontSize: 26,
+        });
+        if (!this.save.goldCollection.includes(body.spec.id)) {
+          this.save = {
+            ...this.save,
+            goldCollection: [...this.save.goldCollection, body.spec.id],
+          };
+          persistSaveData(this.save);
+        }
+      } else if (body.rarity === 'cursed_foil') {
+        this.sound.playCursedHum();
+        this.vfx.spawnCallout('CURSED FOIL!', body.x, body.y - 44, '#C084FC', {
+          subtext: '2.5x SHRED BOUNTY',
+          fontSize: 23,
+        });
+      }
+    }
+
+    // Perk #3: DOUBLE-STUFFED SCAMS (duct-taped boxes burst into 2 scams!)
+    if (
+      !wasBribe &&
+      wasDuctTape &&
+      body.spec.verdict === 'shred' &&
+      (this.activePerks.double_stuffed_scams ?? 0) > 0 &&
+      this.world.bodies.length < 11
+    ) {
+      const bonusSpec = this.rng.pick(SCAM_ITEMS);
+      const clone = this.world.spawnPackage('box_duct_tape', bonusSpec, body.x + 28, body.y + 12, {
+        revealed: true,
+        rarity: this.rollItemRarity(),
+      });
+      clone.revealedAt = this.elapsed;
+      clone.vx = 180;
+      clone.vy = -85;
+      clone.zVel = 2.1;
+      this.vfx.spawnCallout('DOUBLE-STUFFED!', body.x, body.y - 26, '#F472B6', { fontSize: 22 });
+    }
+
+    // Perk #2: CHAIN-LIGHTNING BOX CUTTER (or Black Friday Frenzy auto-chain!)
+    const chainLvl = this.activePerks.chain_lightning_cutter ?? 0;
+    if (!isChainArc && (chainLvl > 0 || this.frenzy.active)) {
+      const maxRange = chainLvl > 0 ? 140 : 110;
+      const maxTargets = chainLvl > 0 ? Math.min(4, chainLvl * 2) : 2;
+      const nearby = this.world.bodies
+        .filter(
+          (other) =>
+            other.uid !== body.uid &&
+            other.state === 'sealed' &&
+            Math.hypot(other.x - body.x, other.y - body.y) <= maxRange
+        )
+        .slice(0, maxTargets);
+      if (nearby.length > 0) {
+        this.sound.playChainLightning();
+        for (const target of nearby) {
+          this.vfx.spawnLightningArc(body.x, body.y, target.x, target.y, '#38BDF8');
+          this.sliceBody(target, sliceAngle, true);
+        }
+      }
+    }
 
     // Mark discovered in 64-item encyclopedia
     if (!this.save.discoveredItems.includes(body.spec.id)) {
@@ -899,6 +1360,69 @@ export class ReturnDeniedEngine {
     }
 
     this.emitHud();
+  }
+
+  private detonateAlarmClock(clockBody: DeskBody): void {
+    const idx = this.world.bodies.indexOf(clockBody);
+    if (idx !== -1) this.world.bodies.splice(idx, 1);
+    this.sound.playFrenzyBassDrop();
+    this.shakeAmp = Math.max(this.shakeAmp, 14);
+    this.vfx.spawnShredBurst(clockBody.x, clockBody.y, true, true);
+    this.vfx.spawnCallout('ALARM BLAST x2!', clockBody.x, clockBody.y - 24, PALETTE.hazardYellow, {
+      starburst: true,
+      fontSize: 32,
+    });
+
+    const openScams = this.world.bodies.filter(
+      (b) => b.state === 'revealed' && b.spec.verdict === 'shred'
+    );
+    for (const scam of openScams) {
+      this.vfx.spawnLightningArc(clockBody.x, clockBody.y, scam.x, scam.y, PALETTE.hazardYellow);
+      const sIdx = this.world.bodies.indexOf(scam);
+      if (sIdx !== -1) this.world.bodies.splice(sIdx, 1);
+      this.awardPayout(scam, 'shred', 2.0, 'ALARM BLAST');
+    }
+    this.emitHud();
+  }
+
+  private handleWallBounce(
+    body: DeskBody,
+    impactSpeed: number,
+    wall: 'top' | 'bottom' | 'left' | 'right'
+  ): void {
+    if (this.phase !== 'PLAYING') return;
+    this.sound.playImpact(body.spec.material, impactSpeed, body.mass);
+
+    // Accidental fading ink smudges when items slam near bottom counter stamp rest area
+    if (wall === 'bottom') {
+      if (body.x < WORLD_WIDTH * 0.42) {
+        this.vfx.spawnInkSmudge(body.x, body.y + 8, PALETTE.refundGreen);
+      } else if (body.x > WORLD_WIDTH * 0.58) {
+        this.vfx.spawnInkSmudge(body.x, body.y + 8, PALETTE.shredRed);
+      }
+    }
+
+    // Perk #1: PINBALL LOSS PREVENTION — live critters pay +$35 gold coins on every wall ricochet!
+    const pinballLvl = this.activePerks.pinball_loss_prevention ?? 0;
+    if (
+      pinballLvl > 0 &&
+      body.state === 'revealed' &&
+      (body.spec.quirk === 'raccoon_scamper' ||
+        body.spec.quirk === 'frog_hop' ||
+        body.spec.quirk === 'hopping_teeth')
+    ) {
+      const bonus = 35 * pinballLvl;
+      this.shiftEarnings += bonus;
+      this.save = { ...this.save, cash: this.save.cash + bonus };
+      persistSaveData(this.save);
+      this.sound.playBankShotPing();
+      this.vfx.spawnCoinFountain(body.x, body.y, 6);
+      this.vfx.spawnCallout(`+$${bonus} PINBALL!`, body.x, body.y - 20, PALETTE.hazardYellow, {
+        fontSize: 22,
+      });
+    } else if (body.wasThrown && impactSpeed > 150) {
+      this.sound.playBankShotPing();
+    }
   }
 
   private handleCollision(a: DeskBody, b: DeskBody, impactSpeed: number): void {
@@ -935,23 +1459,38 @@ export class ReturnDeniedEngine {
   private handleEnterShredder(body: DeskBody): void {
     const heavy = body.mass >= 6.0;
     const overdrive = this.save.upgrades.shredder_overdrive;
-    if (heavy && overdrive < 2) {
+    if (heavy && overdrive < 2 && !this.frenzy.active) {
       this.bogdownTimer = 0.65;
-      this.lightDipTimer = 0.22; // Overhead fluorescent power dip flicker!
+      this.lightDipTimer = 0.22;
     }
-    this.hitstopTimer = heavy ? 0.065 : 0.032;
+    this.hitstopTimer = heavy && !this.frenzy.active ? 0.065 : 0.032;
     this.shakeAmp = Math.max(this.shakeAmp, heavy ? 13 : 7);
     this.shredFlash = 1;
 
     if (this.phase === 'PLAYING') {
-      this.sound.playShredCrunch(body.mass, heavy && overdrive < 2);
+      this.sound.playShredCrunch(body.mass, heavy && overdrive < 2 && !this.frenzy.active);
     }
+    const xrayOvercharged = body.xrayScanned && (this.activePerks.xray_overcharge ?? 0) > 0;
     this.vfx.spawnShredBurst(
       body.x,
       body.y,
       heavy,
-      body.spec.quirk === 'coins_burst'
+      body.spec.quirk === 'coins_burst' || body.rarity === 'solid_gold',
+      xrayOvercharged
     );
+
+    // Perk #7: MAGNETIC OVERLOAD radial shockwave blasts lightweight scams straight right!
+    if ((this.activePerks.magnetic_overload ?? 0) > 0 && body.spec.magnetic) {
+      this.sound.playChainLightning();
+      for (const other of this.world.bodies) {
+        if (other.uid === body.uid || other.state !== 'revealed') continue;
+        if (other.spec.verdict === 'shred' && other.mass < 5.0) {
+          other.vx += 720;
+          other.vy += (WORLD_HEIGHT * 0.5 - other.y) * 0.9;
+          this.vfx.spawnLightningArc(body.x, body.y, other.x, other.y, PALETTE.hazardYellow);
+        }
+      }
+    }
   }
 
   private handleEnterRefund(body: DeskBody): void {
@@ -959,10 +1498,302 @@ export class ReturnDeniedEngine {
     this.vfx.spawnRefundBurst(body.x, body.y);
   }
 
+  private addFrenzyHeat(pct: number): void {
+    const triggered = this.frenzy.addHeat(pct);
+    this.shredHeat = Math.max(this.shredHeat, this.frenzy.gauge / 100);
+    if (triggered) {
+      this.sound.playFrenzySiren();
+      this.shakeAmp = Math.max(this.shakeAmp, 14);
+      this.vfx.spawnCallout('BLACK FRIDAY FRENZY!', WORLD_WIDTH * 0.5, 360, PALETTE.hazardYellow, {
+        subtext: '3.0x PAYOUTS · CHAIN SLICE · 12 SECONDS!',
+        starburst: true,
+        fontSize: 36,
+        chromatic: true,
+        maxLife: 1.4,
+      });
+      this.recordQuest('frenzy_trigger', 1);
+      this.emitHud();
+    }
+  }
+
+  private triggerFrenzyFinisher(frenzyPayout: number): void {
+    this.sound.playFrenzyBassDrop();
+    this.hitstopTimer = 0.06;
+    this.shakeAmp = 18;
+    let bonusTotal = frenzyPayout;
+
+    // Launch every remaining box on the belt straight into the shredder in one explosion!
+    const remaining = this.world.bodies.filter(
+      (b) => b.state === 'sealed' || b.state === 'revealed'
+    );
+    for (const b of remaining) {
+      this.vfx.spawnShredBurst(b.x, b.y, true, true);
+      const val = Math.round(b.spec.value * 3);
+      bonusTotal += val;
+      this.shiftEarnings += val;
+      this.save = {
+        ...this.save,
+        cash: this.save.cash + val,
+        lifetimeShreddedValue: this.save.lifetimeShreddedValue + val,
+      };
+    }
+    this.world.clear();
+    persistSaveData(this.save);
+    this.vfx.spawnCoinFountain(WORLD_WIDTH * 0.5, 480, 26);
+    this.vfx.spawnCallout(
+      `FRENZY PAYOUT: +$${bonusTotal.toLocaleString()}`,
+      WORLD_WIDTH * 0.5,
+      440,
+      PALETTE.hazardYellow,
+      {
+        subtext: 'DESK VAPORIZED!',
+        starburst: true,
+        fontSize: 36,
+        chromatic: true,
+        maxLife: 1.8,
+      }
+    );
+    this.emitHud();
+  }
+
+  private triggerOverflowSweep(): void {
+    this.overflowTimer = 0;
+    this.sweepBarX = -20;
+    this.sound.playManagerGarble();
+    const dock = Math.round(this.shiftEarnings * 0.15);
+    this.shiftEarnings = Math.max(0, this.shiftEarnings - dock);
+    this.shakeAmp = Math.max(this.shakeAmp, 12);
+    // Clear excess oldest items so play flows cleanly without soft-locking
+    while (this.world.bodies.length > 3) {
+      const removed = this.world.bodies.shift();
+      if (removed) {
+        this.vfx.spawnDustPuff(removed.x, removed.y, ['#9CA3AF', PALETTE.cardboard], 5);
+      }
+    }
+    this.vfx.spawnCallout('OVERFLOW SWEEP!', WORLD_WIDTH * 0.5, 340, PALETTE.shredRed, {
+      subtext: dock > 0 ? `MANAGER DOCKED -$${dock}` : 'DESK CLEARED!',
+      starburst: true,
+      fontSize: 30,
+    });
+    this.emitHud();
+  }
+
+  private triggerPerkDraft(): void {
+    this.nextPerkDraftTime = Math.max(0, this.nextPerkDraftTime - 60);
+    if (this.nextPerkDraftTime <= 15) this.nextPerkDraftTime = -999;
+    this.perkDraftOptions = draftThreePerks(() => this.rng.next());
+    this.phase = 'PERK_DRAFT';
+    this.sound.playStickyNoteSlap();
+    this.emitHud();
+  }
+
+  private recordQuest(kind: Parameters<QuestTracker['record']>[0], amount: number, isAbsolute = false): void {
+    const completed = this.questTracker.record(kind, amount, this.elapsed, isAbsolute);
+    for (const q of completed) {
+      this.shiftEarnings += q.reward;
+      this.save = { ...this.save, cash: this.save.cash + q.reward };
+      persistSaveData(this.save);
+      this.sound.playQuestScratch();
+      this.vfx.spawnCoinFountain(WORLD_WIDTH * 0.5, 240, 10);
+      this.vfx.spawnCallout(`QUEST DONE! +$${q.reward}`, WORLD_WIDTH * 0.5, 220, PALETTE.refundGlow, {
+        subtext: q.label.toUpperCase(),
+        starburst: true,
+        fontSize: 26,
+      });
+    }
+  }
+
+  /**
+   * 4-Stage Balatro-style Multiplicative Scoring Cascade:
+   * TOTAL = (Base Value + Speed Bonus) * Streak Mult * Shredder Heat * Badge Synergy
+   */
+  private awardPayout(
+    body: DeskBody,
+    action: 'refund' | 'shred',
+    extraMult = 1,
+    customTag?: string
+  ): void {
+    this.combo += 1;
+    this.maxCombo = Math.max(this.maxCombo, this.combo);
+    this.recordQuest('streak_reach', this.combo, true);
+
+    const sortDuration = body.revealedAt >= 0 ? this.elapsed - body.revealedAt : 9;
+    const isBlitz = sortDuration <= 1.2;
+    const isFast = sortDuration <= 1.4;
+    if (isFast) this.recordQuest('fast_sort', 1);
+
+    const fastHandsLvl = this.activePerks.fast_hands_bonus ?? 0;
+    const speedBonus = isBlitz ? 30 : isFast ? 15 : 0;
+    const baseStage =
+      body.spec.value +
+      (action === 'shred' ? SCORING.scamShredBonus : SCORING.legitRefundBonus) +
+      speedBonus;
+
+    // Stage 2: Streak multiplier (1.0x up to 5.0x)
+    const streakMult = Number(Math.min(5.0, 1 + (this.combo - 1) * 0.25).toFixed(2));
+
+    // Stage 3: Shredder Heat / Black Friday Frenzy multiplier
+    const heatMult = this.frenzy.getHeatMultiplier();
+
+    // Stage 4: Synergy & Rarity multipliers
+    let badgeMult = extraMult;
+    const tags: string[] = [];
+    if (customTag) tags.push(customTag);
+
+    if (body.rarity === 'solid_gold') {
+      badgeMult *= 6.0;
+      tags.push('GOLD 6x');
+      this.recordQuest('rare_sort', 1);
+    } else if (body.rarity === 'cursed_foil') {
+      badgeMult *= action === 'shred' ? 2.5 : 1.5;
+      tags.push('FOIL 2.5x');
+      this.recordQuest('rare_sort', 1);
+    }
+
+    if (isBlitz && fastHandsLvl > 0) {
+      badgeMult *= Math.pow(2, fastHandsLvl);
+      tags.push('BLITZ x2');
+      if (this.frenzy.active) this.frenzy.extendTimer(1.5 * fastHandsLvl);
+    }
+
+    if (action === 'shred' && body.xrayScanned && (this.activePerks.xray_overcharge ?? 0) > 0) {
+      badgeMult *= Math.pow(2.5, this.activePerks.xray_overcharge ?? 1);
+      tags.push('X-RAY 2.5x');
+    }
+
+    const activeCount = this.world.bodies.filter(
+      (b) => b.state === 'sealed' || b.state === 'revealed'
+    ).length;
+    if ((this.activePerks.overflow_adrenaline ?? 0) > 0 && activeCount >= 5) {
+      badgeMult *= Math.pow(2.0, this.activePerks.overflow_adrenaline ?? 1);
+      tags.push('CHAOS 2x');
+    }
+
+    // Bank shot trick-shot bonus!
+    let bankBonus = 0;
+    if (body.wasThrown && body.wallBounces > 0) {
+      bankBonus = 50;
+      tags.push('BANK SHOT +$50');
+      this.recordQuest('bank_shot', 1);
+    }
+
+    const upgradeMult =
+      (1 + this.save.upgrades.turbo_belt * 0.15) *
+      (action === 'shred' ? 1 + this.save.upgrades.shredder_overdrive * 0.2 : 1);
+
+    const earned = Math.round(baseStage * streakMult * heatMult * badgeMult * upgradeMult) + bankBonus;
+
+    this.shiftEarnings += earned;
+    this.itemsProcessed += 1;
+    if (action === 'shred') {
+      this.scamsShredded += 1;
+      if (body.mass >= 6.0) this.recordQuest('heavy_shred', 1);
+      // Charge Black Friday Frenzy gauge (+8% normal, +18% heavy!)
+      this.addFrenzyHeat(body.mass >= 6.0 ? 18 : 8);
+      // Unlock confiscated trophy for weird/cursed/hazard/rare items
+      if (
+        (body.spec.category === 'hazard' ||
+          body.spec.category === 'vip' ||
+          body.rarity !== 'standard') &&
+        !this.save.trophies.includes(body.spec.id)
+      ) {
+        this.save = {
+          ...this.save,
+          trophies: [...this.save.trophies, body.spec.id].slice(-12),
+        };
+      }
+    } else {
+      this.legitRefunded += 1;
+    }
+
+    this.frenzy.recordFrenzyEarnings(earned);
+    this.recordCash(earned, action === 'shred');
+
+    // Determine visual escalation tier (<$100, $100-$499, $500-$2499, $2500+ MEGA JACKPOT)
+    const tier: 0 | 1 | 2 | 3 =
+      earned >= 2500 ? 3 : earned >= 500 ? 2 : earned >= 100 ? 1 : 0;
+
+    // C-Major Pentatonic Pitch-Climb Chime!
+    this.sound.playPentatonicPayout(this.combo, tier);
+
+    const calloutX = action === 'shred' ? 416 : 146;
+    const calloutY = Math.max(210, Math.min(720, body.y));
+
+    // Rhythmic 70ms staggered math cascade when multipliers stack!
+    if (this.combo >= 2 || badgeMult > 1.05 || this.frenzy.active) {
+      this.vfx.spawnCallout(`$${baseStage} × ${streakMult}x`, calloutX, calloutY + 34, PALETTE.paper, {
+        fontSize: 18,
+        delay: 0,
+        maxLife: 0.65,
+      });
+      if (heatMult > 1.05 || badgeMult > 1.05) {
+        this.vfx.spawnCallout(
+          `×${(heatMult * badgeMult).toFixed(1)} ${tags[0] ?? 'HEAT'}`,
+          calloutX,
+          calloutY + 14,
+          '#38BDF8',
+          {
+            fontSize: 19,
+            delay: 0.07,
+            maxLife: 0.72,
+          }
+        );
+      }
+    }
+
+    // Final Total Tier Callout
+    const totalDelay = this.combo >= 2 || badgeMult > 1.05 ? 0.14 : 0;
+    const color =
+      tier === 3
+        ? PALETTE.hazardYellow
+        : tier === 2
+          ? PALETTE.shredRed
+          : tier === 1
+            ? PALETTE.hazardYellow
+            : PALETTE.paper;
+    const fontSize = tier === 3 ? 44 : tier === 2 ? 36 : tier === 1 ? 28 : 22;
+    const subtext =
+      tier === 3
+        ? 'MEGA JACKPOT!!'
+        : this.combo >= 10
+          ? `IN THE ZONE x${this.combo}!`
+          : tags.length > 0
+            ? tags.join(' · ')
+            : action === 'shred'
+              ? 'SCAM SHREDDED'
+              : 'VALID REFUND';
+
+    this.vfx.spawnCallout(`+$${earned.toLocaleString()}`, calloutX, calloutY - 12, color, {
+      subtext,
+      starburst: tier >= 2 || this.combo >= 5,
+      fontSize,
+      delay: totalDelay,
+      chromatic: tier === 3,
+      maxLife: tier >= 2 ? 1.3 : 1.05,
+    });
+
+    if (tier === 1) {
+      this.vfx.spawnCoinFountain(calloutX, calloutY, 6);
+    } else if (tier === 2) {
+      this.shakeAmp = Math.max(this.shakeAmp, 6);
+      this.vfx.spawnCoinFountain(calloutX, calloutY, 12);
+    } else if (tier === 3) {
+      this.hitstopTimer = 0.045;
+      this.shakeAmp = Math.max(this.shakeAmp, 15);
+      this.vfx.spawnCoinFountain(WORLD_WIDTH * 0.5, 420, 24);
+    }
+
+    this.highlights.unshift({
+      name: body.spec.name,
+      action: action === 'shred' ? 'SHREDDED' : 'REFUNDED',
+      delta: earned,
+    });
+    if (this.highlights.length > 6) this.highlights.pop();
+  }
+
   private handleCompleteShred(body: DeskBody): void {
     if (this.phase !== 'PLAYING') return;
 
-    // Gentle correction during tutorial if player shreds the training toaster
     if (this.tutorialStep === 'slice_legit' || this.tutorialStep === 'refund_legit') {
       this.sound.playWrongBuzzer();
       this.vfx.spawnCallout('TRY LEFT!', WORLD_WIDTH * 0.5, 520, PALETTE.refundGreen, {
@@ -973,68 +1804,56 @@ export class ReturnDeniedEngine {
       return;
     }
 
-    const correct = body.spec.verdict === 'shred';
+    if (body.isBribeCrate) {
+      this.bribeCtrl.dismissOffer();
+    }
+
+    const correct = body.spec.verdict === 'shred' || this.frenzy.active;
     if (body.spec.quirk === 'coins_burst') {
       this.vfx.spawnShredBurst(520, body.y, true, true);
     }
 
     if (correct) {
-      this.combo += 1;
-      this.maxCombo = Math.max(this.maxCombo, this.combo);
-      this.shredHeat = Math.min(1, this.shredHeat + 0.24);
-      const mult = Math.min(
-        SCORING.maxComboMultiplier,
-        1 + (this.combo - 1) * SCORING.comboStepMultiplier
-      );
-      const turboBonus = 1 + this.save.upgrades.turbo_belt * 0.15;
-      const shredBonus = 1 + this.save.upgrades.shredder_overdrive * 0.2;
-      const earned = Math.round((body.spec.value + SCORING.scamShredBonus) * mult * turboBonus * shredBonus);
-
-      this.shiftEarnings += earned;
-      this.itemsProcessed += 1;
-      this.scamsShredded += 1;
-      this.recordCash(earned, true);
-
-      const isJackpot = body.spec.quirk === 'safe_jackpot' || earned >= 300;
-      this.vfx.spawnCallout(
-        `+$${earned}`,
-        420,
-        body.y,
-        isJackpot ? PALETTE.hazardYellow : PALETTE.refundGlow,
-        {
-          subtext: isJackpot ? 'VAULT JACKPOT!' : this.combo >= 3 ? `CRUNCH x${this.combo}!` : 'SCAM SHREDDED',
-          starburst: isJackpot || this.combo >= 4,
-          scale: isJackpot ? 1.18 : 1.0,
-        }
-      );
-
-      this.highlights.unshift({
-        name: body.spec.name,
-        action: 'SHREDDED',
-        delta: earned,
-      });
-
+      this.awardPayout(body, 'shred');
       if (this.tutorialStep === 'shred_scam') {
         this.tutorialStep = 'none';
         this.spawnTimer = 0.65;
         this.vfx.spawnCallout('YOU GOT IT!', WORLD_WIDTH * 0.5, 420, PALETTE.hazardYellow, {
           subtext: 'SHIFT CLOCK RUNNING!',
           starburst: true,
-          scale: 1.1,
+          fontSize: 32,
         });
       }
     } else {
       this.applyMistake(body, 'LEGIT ITEM SHREDDED!', 415, body.y);
     }
 
-    if (this.highlights.length > 6) this.highlights.pop();
     this.emitHud();
   }
 
   private handleCompleteRefund(body: DeskBody): void {
     if (this.phase !== 'PLAYING') return;
 
-    // Gentle correction during tutorial if player refunds the training scam brick
+    // Bribe accepted directly via flicking the sealed black crate left!
+    if (body.customExcuse === '__BRIBE_ACCEPTED__') {
+      this.emitHud();
+      return;
+    }
+    if (body.isBribeCrate && this.bribeCtrl.activeOffer?.bodyUid === body.uid) {
+      const amt = this.bribeCtrl.acceptDirtyCash();
+      this.shiftEarnings += amt;
+      this.save = { ...this.save, cash: this.save.cash + amt };
+      persistSaveData(this.save);
+      this.vfx.spawnCoinFountain(150, body.y, 14);
+      this.vfx.spawnCallout(`+$${amt} DIRTY CASH`, 175, body.y, PALETTE.hazardYellow, {
+        subtext: 'BRIBE POCKETED!',
+        starburst: true,
+        fontSize: 28,
+      });
+      this.emitHud();
+      return;
+    }
+
     if (this.tutorialStep === 'slice_scam' || this.tutorialStep === 'shred_scam') {
       this.sound.playWrongBuzzer();
       this.vfx.spawnCallout('TRY RIGHT!', WORLD_WIDTH * 0.5, 520, PALETTE.shredRed, {
@@ -1047,42 +1866,15 @@ export class ReturnDeniedEngine {
 
     const correct = body.spec.verdict === 'refund' && body.state !== 'sealed';
     if (correct) {
-      this.combo += 1;
-      this.maxCombo = Math.max(this.maxCombo, this.combo);
-      const mult = Math.min(
-        SCORING.maxComboMultiplier,
-        1 + (this.combo - 1) * SCORING.comboStepMultiplier
-      );
-      const turboBonus = 1 + this.save.upgrades.turbo_belt * 0.15;
-      const earned = Math.round((body.spec.value + SCORING.legitRefundBonus) * mult * turboBonus);
-
-      this.shiftEarnings += earned;
-      this.itemsProcessed += 1;
-      this.legitRefunded += 1;
-      this.recordCash(earned, false);
-      this.sound.playRefundChime(this.combo);
-
-      this.vfx.spawnCallout(`+$${earned}`, 142, body.y, PALETTE.refundGreen, {
-        subtext: this.combo >= 3 ? `CLEAN x${this.combo}!` : 'VALID REFUND',
-        starburst: this.combo >= 4,
-      });
-
-      this.highlights.unshift({
-        name: body.spec.name,
-        action: 'REFUNDED',
-        delta: earned,
-      });
-
+      this.awardPayout(body, 'refund');
       if (this.tutorialStep === 'refund_legit') {
         this.spawnTutorialScamBox();
       }
     } else {
-      const label =
-        body.state === 'sealed' ? 'UNCHECKED BOX!' : 'SCAM REFUNDED!';
+      const label = body.state === 'sealed' ? 'UNCHECKED BOX!' : 'SCAM REFUNDED!';
       this.applyMistake(body, label, 150, body.y);
     }
 
-    if (this.highlights.length > 6) this.highlights.pop();
     this.emitHud();
   }
 
@@ -1093,12 +1885,29 @@ export class ReturnDeniedEngine {
       totalProcessed: this.save.totalProcessed + 1,
       totalScamsShredded: this.save.totalScamsShredded + (isShred ? 1 : 0),
       totalLegitRefunded: this.save.totalLegitRefunded + (isShred ? 0 : 1),
+      lifetimeShreddedValue: this.save.lifetimeShreddedValue + (isShred ? earned : 0),
       bestCombo: Math.max(this.save.bestCombo, this.combo),
     };
     persistSaveData(this.save);
   }
 
   private applyMistake(body: DeskBody, reason: string, x: number, y: number): void {
+    // Perk #11: SHADY INSURANCE — waives first mistake, saves streak & pays +$100!
+    if ((this.activePerks.shady_insurance ?? 0) > 0 && !this.shadyInsuranceUsed) {
+      this.shadyInsuranceUsed = true;
+      this.shiftEarnings += 100;
+      this.save = { ...this.save, cash: this.save.cash + 100 };
+      persistSaveData(this.save);
+      this.sound.playStampSlam('refund');
+      this.vfx.spawnCallout('INTERNAL AUDIT WAIVED!', WORLD_WIDTH * 0.5, 420, PALETTE.refundGlow, {
+        subtext: 'STREAK SAVED · +$100 INSURANCE!',
+        starburst: true,
+        fontSize: 28,
+      });
+      return;
+    }
+
+    const hadStreak = this.combo >= 3;
     this.combo = 0;
     this.strikes += 1;
     this.mistakes += 1;
@@ -1110,11 +1919,15 @@ export class ReturnDeniedEngine {
     };
     persistSaveData(this.save);
 
-    this.sound.playWrongBuzzer();
+    if (hadStreak) {
+      this.sound.playStreakBreakTapeJam();
+    } else {
+      this.sound.playWrongBuzzer();
+    }
     this.shakeAmp = Math.max(this.shakeAmp, 12);
     this.vfx.spawnCallout(`-$${penalty}`, x, y, PALETTE.shredRed, {
       subtext: reason,
-      scale: 1.05,
+      fontSize: 30,
     });
 
     this.highlights.unshift({
@@ -1129,7 +1942,7 @@ export class ReturnDeniedEngine {
   }
 
   private triggerVipDilemma(): void {
-    this.nextVipTime = -999; // Once per shift for tight pacing
+    this.nextVipTime = -999;
     const vip = this.rng.pick(VIP_DILEMMAS);
     this.pendingVip = vip;
     this.phase = 'VIP_DILEMMA';
@@ -1219,31 +2032,390 @@ export class ReturnDeniedEngine {
       ctx.translate(sx, sy);
     }
 
-    // PASS 1: Industrial Steel Desk Layout + Animated Belt + Rotating Shredder Teeth
+    // PASS 1: Industrial Steel Desk Layout + Corporate Ladder Skin + Animated Belt + Shredder Teeth
     ctx.drawImage(this.atlas.deskImage, 0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+    this.renderCorporateDeskTheme(ctx);
     this.renderConveyorAnimation(ctx);
     this.renderShredderTeethAnimation(ctx);
     this.renderDeskContraptionsUnder(ctx);
+    this.vfx.renderInkSmudges(ctx);
 
     // PASS 2: Dedicated Dynamic Z-Elevation Shadow Pass (BEFORE sprites!)
     this.renderShadowsPass(ctx);
 
-    // PASS 3: All Packages & Revealed Items (with X-Ray scanline beam & quirks!)
+    // PASS 3: All Packages & Revealed Items (Rarity Sheen, Bribe Padlock, X-Ray, Aim Preview)
+    this.renderAimPreviewDots(ctx);
     this.renderBodiesPass(ctx);
 
-    // PASS 4: Overhead Contraptions (X-Ray Arch Bridge, Auto-Slicer Arm, Magnet Crane)
+    // PASS 4: Overhead Contraptions + Brass Frenzy Gauge + Overflow Desk Phone + Sweep Bar + Trophy Shelf
     this.renderDeskContraptionsOver(ctx);
+    this.renderFrenzyGaugeAndPhone(ctx);
+    this.renderTrophyShelf(ctx);
 
-    // PASS 5: Chute Spill Lighting, Overhead Fluorescent Pool & Ballast Dip Flicker
+    // PASS 5: Chute Spill Lighting, Black Friday Frenzy Amber & Beacons, Fluorescent Pool
     this.renderStudioLightingPass(ctx);
 
-    // PASS 6: Swipe Trail Ribbon, VFX Bursts, Particles, Dust Motes, Callouts, Tutorial Coach & Paper Grain
+    // PASS 6: Swipe Trail Ribbon, VFX Bursts, Lightning, Particles, Callouts, Tutorial Coach & Paper Grain
     this.renderSwipeTrail(ctx);
     this.vfx.renderDust(ctx);
     this.vfx.render(ctx, this.atlas);
     this.renderTutorialCoachOverlay(ctx);
     this.renderPaperGrain(ctx);
 
+    ctx.restore();
+  }
+
+  private renderCorporateDeskTheme(ctx: CanvasRenderingContext2D): void {
+    const rank = getCorporateRank(this.save.lifetimeShreddedValue).current.level;
+    const conv = ZONES.conveyor;
+    const mat = ZONES.cuttingMat;
+    ctx.save();
+
+    // Rank 2+: Coffee stain ring & tiny counter sticker on steel apron
+    if (rank >= 2) {
+      ctx.strokeStyle = 'rgba(92, 54, 24, 0.28)';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.arc(146, 854, 17, 0.3, Math.PI * 1.9);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(414, 856);
+      ctx.rotate(-0.14);
+      ctx.fillStyle = PALETTE.hazardYellow;
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.lineWidth = 2;
+      ctx.fillRect(-24, -10, 48, 20);
+      ctx.strokeRect(-24, -10, 48, 20);
+      ctx.fillStyle = PALETTE.ink;
+      ctx.font = '800 8px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('NO REFUNDS', 0, 3);
+      ctx.restore();
+    }
+
+    // Rank 3+: Neon-green LED edge strips along conveyor rails
+    if (rank >= 3) {
+      ctx.strokeStyle = 'rgba(34, 197, 94, 0.65)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(conv.x + 6, conv.y + 3);
+      ctx.lineTo(conv.x + conv.w - 6, conv.y + 3);
+      ctx.moveTo(conv.x + 6, conv.y + conv.h - 3);
+      ctx.lineTo(conv.x + conv.w - 6, conv.y + conv.h - 3);
+      ctx.stroke();
+    }
+
+    // Rank 4+: Brass Shredder trim + red alignment laser sightline across belt
+    if (rank >= 4) {
+      ctx.strokeStyle = '#D99B26';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(ZONES.shredderTeeth.x - 4, ZONES.shredderTeeth.y - 4, ZONES.shredderTeeth.w + 8, ZONES.shredderTeeth.h + 8);
+      ctx.strokeStyle = 'rgba(230, 57, 70, 0.35)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.moveTo(conv.x + 12, conv.y + conv.h * 0.5);
+      ctx.lineTo(ZONES.shredderTeeth.x, conv.y + conv.h * 0.5);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Rank 5+: Midnight Overtime cool indigo ambient desk tint
+    if (rank >= 5) {
+      ctx.fillStyle = 'rgba(18, 24, 52, 0.14)';
+      ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+    }
+
+    // Rank 6+: Executive marble inlay frame around the cutting mat
+    if (rank >= 6) {
+      ctx.strokeStyle = 'rgba(243, 238, 217, 0.45)';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(mat.x + 4, mat.y + 4, mat.w - 8, mat.h - 8);
+    }
+
+    // Rank 7: Executive Solid Gold Shredder Teeth sheen
+    if (rank >= 7) {
+      ctx.fillStyle = 'rgba(245, 183, 0, 0.24)';
+      ctx.fillRect(ZONES.shredderTeeth.x, ZONES.shredderTeeth.y, ZONES.shredderTeeth.w, ZONES.shredderTeeth.h);
+    }
+
+    ctx.restore();
+  }
+
+  private renderTrophyShelf(ctx: CanvasRenderingContext2D): void {
+    const trophies = this.save.trophies;
+    ctx.save();
+
+    // Brushed steel shelf ledge bolted across top 34px
+    const grad = ctx.createLinearGradient(0, 0, 0, 34);
+    grad.addColorStop(0, '#3A3F47');
+    grad.addColorStop(0.82, '#2B2E33');
+    grad.addColorStop(1, '#1E1B18');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, WORLD_WIDTH, 34);
+
+    // Subtle steel bottom lip & bolts
+    ctx.fillStyle = '#525864';
+    ctx.fillRect(0, 30, WORLD_WIDTH, 2);
+    ctx.fillStyle = '#1E1B18';
+    ctx.fillRect(0, 32, WORLD_WIDTH, 2.5);
+
+    if (trophies.length === 0) {
+      ctx.fillStyle = 'rgba(243, 238, 217, 0.42)';
+      ctx.font = '700 10px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('CONFISCATED TROPHY LEDGE · SHRED CURSED & RARE SCAMS', WORLD_WIDTH * 0.5, 21);
+      ctx.restore();
+      return;
+    }
+
+    const slotW = 42;
+    const totalW = trophies.length * slotW;
+    const startX = Math.max(24, (WORLD_WIDTH - totalW) * 0.5) + slotW * 0.5;
+
+    for (let i = 0; i < trophies.length; i++) {
+      const id = trophies[i];
+      const sprite = this.atlas.items[id];
+      if (!sprite) continue;
+      const cx = startX + i * slotW;
+      const bounce = this.trophyBounce[id] ?? 0;
+      const hopY = Math.sin(bounce * Math.PI) * 9;
+      const tilt = Math.sin(bounce * Math.PI * 2) * 0.18;
+
+      ctx.save();
+      ctx.translate(cx, 18 - hopY);
+      ctx.rotate(tilt);
+      ctx.drawImage(sprite.canvas, -14, -14, 28, 28);
+
+      // Porcelain doll red glowing eyes Easter egg!
+      if (id === 'porcelain_doll' && this.dollEyeFlashTimer > 0) {
+        ctx.fillStyle = '#FF2A3C';
+        ctx.beginPath();
+        ctx.arc(-3.5, -4, 2.2, 0, Math.PI * 2);
+        ctx.arc(3.5, -4, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  private renderFrenzyGaugeAndPhone(ctx: CanvasRenderingContext2D): void {
+    ctx.save();
+
+    // 1. Worn yellow-and-black MAX CAPACITY LINE when conveyor gets crowded
+    const unsortedCount = this.world.bodies.filter(
+      (b) => b.state === 'sealed' || b.state === 'revealed'
+    ).length;
+    if (unsortedCount >= 5 || this.overflowTimer > 0) {
+      const lx = ZONES.conveyor.x + 12;
+      const pulse = 0.55 + 0.45 * Math.sin(this.elapsed * 12);
+      ctx.save();
+      ctx.globalAlpha = this.overflowTimer > 0 ? 0.92 : 0.48;
+      ctx.strokeStyle = PALETTE.hazardYellow;
+      ctx.lineWidth = 4;
+      ctx.setLineDash([8, 8]);
+      ctx.beginPath();
+      ctx.moveTo(lx, ZONES.conveyor.y + 4);
+      ctx.lineTo(lx, ZONES.conveyor.y + ZONES.conveyor.h - 4);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = this.overflowTimer > 0 ? PALETTE.shredRed : PALETTE.hazardYellow;
+      ctx.font = '800 9px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.lineWidth = 3;
+      const warnTxt =
+        this.overflowTimer > 0
+          ? `OVERFLOW! ${(3.5 - this.overflowTimer).toFixed(1)}s`
+          : `CAPACITY ${unsortedCount}/7`;
+      ctx.strokeText(warnTxt, lx + 6, ZONES.conveyor.y + 16);
+      ctx.fillText(warnTxt, lx + 6, ZONES.conveyor.y + 16);
+      ctx.globalAlpha = pulse;
+      ctx.restore();
+    }
+
+    // 2. Physical Brass Analog Frenzy Pressure Gauge mounted on Shredder housing (x=504, y=156)
+    const gx = 504;
+    const gy = 156;
+    const gr = 32;
+    const pct = this.frenzy.active ? this.frenzy.timeRemaining / 12 : this.frenzy.gauge / 100;
+    const jitter =
+      this.frenzy.active || pct > 0.72
+        ? (Math.sin(this.elapsed * 52) * 0.08 + (Math.random() - 0.5) * 0.05)
+        : 0;
+
+    // Outer brass bezel
+    ctx.fillStyle = this.frenzy.active ? '#F5B700' : '#B8893A';
+    ctx.strokeStyle = PALETTE.ink;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(gx, gy, gr, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Inner cream dial face
+    ctx.fillStyle = this.frenzy.active ? '#FFF3C4' : '#F3EED9';
+    ctx.beginPath();
+    ctx.arc(gx, gy, gr - 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Danger red arc (75%-100%)
+    ctx.strokeStyle = PALETTE.shredRed;
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.arc(gx, gy, gr - 9, -Math.PI * 0.15, Math.PI * 0.25);
+    ctx.stroke();
+
+    // Active gauge fill arc
+    ctx.strokeStyle = this.frenzy.active ? '#F5B700' : '#E63946';
+    ctx.lineWidth = 3.5;
+    const startAng = Math.PI * 0.75;
+    const sweepAng = Math.PI * 1.5;
+    ctx.beginPath();
+    ctx.arc(gx, gy, gr - 13, startAng, startAng + sweepAng * Math.max(0.02, Math.min(1, pct)));
+    ctx.stroke();
+
+    // Trembling red needle
+    const needleAng = startAng + sweepAng * Math.max(0, Math.min(1, pct)) + jitter;
+    ctx.strokeStyle = PALETTE.shredRed;
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(gx, gy);
+    ctx.lineTo(gx + Math.cos(needleAng) * (gr - 10), gy + Math.sin(needleAng) * (gr - 10));
+    ctx.stroke();
+
+    ctx.fillStyle = PALETTE.ink;
+    ctx.beginPath();
+    ctx.arc(gx, gy, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Mini brass label plaque below gauge
+    ctx.fillStyle = this.frenzy.active ? PALETTE.shredRed : PALETTE.ink;
+    ctx.fillRect(gx - 30, gy + gr - 2, 60, 14);
+    ctx.fillStyle = this.frenzy.active ? PALETTE.hazardYellow : '#F3EED9';
+    ctx.font = '800 8px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(
+      this.frenzy.active ? `FRENZY ${Math.ceil(this.frenzy.timeRemaining)}s` : `HEAT ${Math.round(this.frenzy.gauge)}%`,
+      gx,
+      gy + gr + 8
+    );
+
+    // 3. Bolted Red Wall Desk Phone (upper-right steel trim, x=504, y=82)
+    const px = 504;
+    const py = 82;
+    const ringing = this.overflowTimer > 0;
+    const rx = ringing ? Math.sin(this.elapsed * 65) * 3.5 : 0;
+    const ry = ringing ? Math.cos(this.elapsed * 55) * 2.5 : 0;
+
+    ctx.save();
+    ctx.translate(px + rx, py + ry);
+    if (ringing) {
+      // Urgency countdown halo ring (3.5s grace period)
+      const rem = Math.max(0, 1 - this.overflowTimer / 3.5);
+      ctx.strokeStyle = PALETTE.shredRed;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(0, 0, 26, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * rem);
+      ctx.stroke();
+    }
+    // Phone body
+    ctx.fillStyle = ringing ? '#FF3B4E' : '#B91C1C';
+    ctx.strokeStyle = PALETTE.ink;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.roundRect(-16, -12, 32, 26, 5);
+    ctx.fill();
+    ctx.stroke();
+    // Handset bar on top
+    ctx.fillStyle = ringing ? '#FF5566' : '#DC2626';
+    ctx.beginPath();
+    ctx.roundRect(-21, -18, 42, 9, 4);
+    ctx.fill();
+    ctx.stroke();
+    // Rotary dial plate
+    ctx.fillStyle = '#F3EED9';
+    ctx.beginPath();
+    ctx.arc(0, 2, 7.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // 4. Surprise Audit Lockout Hazard Bars over Shredder Chute
+    if (this.bribeCtrl.isShredderLocked()) {
+      const t = ZONES.shredderTeeth;
+      ctx.fillStyle = 'rgba(20, 22, 26, 0.72)';
+      ctx.fillRect(t.x - 10, t.y, t.w + 20, t.h);
+      ctx.strokeStyle = PALETTE.hazardYellow;
+      ctx.lineWidth = 5;
+      for (let y = t.y + 18; y < t.y + t.h - 10; y += 34) {
+        ctx.beginPath();
+        ctx.moveTo(t.x - 8, y);
+        ctx.lineTo(t.x + t.w + 8, y + 14);
+        ctx.stroke();
+      }
+      ctx.fillStyle = PALETTE.shredRed;
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.lineWidth = 3;
+      ctx.fillRect(t.x - 36, t.y + t.h * 0.5 - 22, 96, 44);
+      ctx.strokeRect(t.x - 36, t.y + t.h * 0.5 - 22, 96, 44);
+      ctx.fillStyle = '#F3EED9';
+      ctx.font = '800 12px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('AUDIT LOCK', t.x + 12, t.y + t.h * 0.5 - 3);
+      ctx.fillText(`${this.bribeCtrl.shredderLockTimer.toFixed(1)}s`, t.x + 12, t.y + t.h * 0.5 + 14);
+    }
+
+    // 5. Animated Steel Sweep Pusher Bar when Manager Overflow triggers
+    if (this.sweepBarX > -100) {
+      ctx.fillStyle = PALETTE.hazardYellow;
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.lineWidth = 3.5;
+      ctx.fillRect(this.sweepBarX, ZONES.conveyor.y - 12, 22, ZONES.conveyor.h + 24);
+      ctx.strokeRect(this.sweepBarX, ZONES.conveyor.y - 12, 22, ZONES.conveyor.h + 24);
+    }
+
+    // 6. Shredder Vortex subtle wind suction lines when perk active
+    if ((this.activePerks.shredder_vortex ?? 0) > 0 && !this.bribeCtrl.isShredderLocked()) {
+      ctx.strokeStyle = 'rgba(245, 183, 0, 0.25)';
+      ctx.lineWidth = 2;
+      for (let i = 0; i < 4; i++) {
+        const y = 300 + i * 115 + Math.sin(this.elapsed * 4 + i) * 10;
+        const offset = ((this.elapsed * 160 + i * 40) % 130);
+        ctx.beginPath();
+        ctx.moveTo(350 + offset, y);
+        ctx.lineTo(395 + offset, y);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private renderAimPreviewDots(ctx: CanvasRenderingContext2D): void {
+    const grabbed = this.world.getGrabbedBody();
+    if (!grabbed || grabbed.state !== 'revealed') return;
+    const vel = this.world.getThrowPreviewVelocity(performance.now());
+    if (!vel) return;
+
+    ctx.save();
+    for (let i = 1; i <= 4; i++) {
+      const t = i * 0.075;
+      const px = grabbed.x + vel.vx * t;
+      const py = grabbed.y + vel.vy * t;
+      ctx.globalAlpha = Math.max(0.18, 0.85 - i * 0.16);
+      ctx.fillStyle = PALETTE.paper;
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(px, py, 6 - i * 0.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -1592,6 +2764,93 @@ export class ReturnDeniedEngine {
         ctx.restore();
       }
 
+      // Streak 10+ "IN THE ZONE" golden aura around grabbed items!
+      if (this.combo >= 10 && b.isGrabbed) {
+        ctx.strokeStyle = PALETTE.hazardYellow;
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, b.radius + 9, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Rare Variant Auras: Cursed Foil (purple-cyan shimmer) & Solid Gold Legend (gleaming gold glint)
+      if (!isSealed && b.rarity === 'cursed_foil') {
+        const g = ctx.createRadialGradient(0, 0, 6, 0, 0, b.radius * 1.45);
+        g.addColorStop(0, 'rgba(192, 132, 252, 0.38)');
+        g.addColorStop(0.65, 'rgba(56, 189, 248, 0.22)');
+        g.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, b.radius * 1.45, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (!isSealed && b.rarity === 'solid_gold') {
+        const g = ctx.createRadialGradient(0, 0, 4, 0, 0, b.radius * 1.55);
+        g.addColorStop(0, 'rgba(245, 183, 0, 0.5)');
+        g.addColorStop(0.7, 'rgba(254, 240, 138, 0.24)');
+        g.addColorStop(1, 'rgba(245, 183, 0, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, b.radius * 1.55, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Padlocked Black Duct-Tape Shady Bribe Crate visual stencil!
+      if (isSealed && b.isBribeCrate) {
+        ctx.fillStyle = 'rgba(20, 22, 26, 0.72)';
+        ctx.strokeStyle = PALETTE.hazardYellow;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.roundRect(-drawW * 0.44, -drawH * 0.44, drawW * 0.88, drawH * 0.88, 6);
+        ctx.fill();
+        ctx.stroke();
+
+        // Brass padlock icon drawn in crisp ink geometry
+        ctx.strokeStyle = PALETTE.hazardYellow;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(0, -10, 8, Math.PI, 0);
+        ctx.stroke();
+        ctx.fillStyle = PALETTE.hazardYellow;
+        ctx.strokeStyle = PALETTE.ink;
+        ctx.lineWidth = 2;
+        ctx.fillRect(-11, -9, 22, 16);
+        ctx.strokeRect(-11, -9, 22, 16);
+
+        ctx.fillStyle = PALETTE.paper;
+        ctx.font = '800 9px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('BRIBE $400', 0, 20);
+      }
+
+      // Solid Gold rotating 4-point star glint
+      if (!isSealed && b.rarity === 'solid_gold') {
+        const gx = Math.cos(this.elapsed * 3 + b.uid) * (b.radius * 0.55);
+        const gy = Math.sin(this.elapsed * 3 + b.uid) * (b.radius * 0.45);
+        const s = 6 + Math.sin(this.elapsed * 9) * 2.5;
+        ctx.fillStyle = '#FFFBEB';
+        ctx.beginPath();
+        ctx.moveTo(gx, gy - s);
+        ctx.lineTo(gx + s * 0.3, gy - s * 0.3);
+        ctx.lineTo(gx + s, gy);
+        ctx.lineTo(gx + s * 0.3, gy + s * 0.3);
+        ctx.lineTo(gx, gy + s);
+        ctx.lineTo(gx - s * 0.3, gy + s * 0.3);
+        ctx.lineTo(gx - s, gy);
+        ctx.lineTo(gx - s * 0.3, gy - s * 0.3);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Explosive Alarm Clock fuse countdown arc!
+      if (!isSealed && b.alarmFuse > 0) {
+        const rem = Math.max(0, b.alarmFuse / 3.0);
+        ctx.strokeStyle = PALETTE.shredRed;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(0, 0, b.radius + 11, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * rem);
+        ctx.stroke();
+      }
+
       // Highlight inspected / active item with subtle dashed corner reticle
       if (this.inspectedBodyUid === b.uid && !isSealed && this.phase === 'PLAYING') {
         ctx.strokeStyle =
@@ -1761,7 +3020,42 @@ export class ReturnDeniedEngine {
     ctx.fillStyle = lightGrad;
     ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
 
-    // 4. Fluorescent ballast power-dip flicker during heavy shredder bogdown!
+    // 4. Black Friday Frenzy warm amber atmosphere (14%) + spinning red hazard beacons on both chutes!
+    if (this.frenzy.active) {
+      ctx.fillStyle = 'rgba(245, 183, 0, 0.14)';
+      ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+
+      const beacons = [
+        { x: 52, y: 215 },
+        { x: WORLD_WIDTH - 52, y: 215 },
+      ];
+      for (const b of beacons) {
+        const ang = this.elapsed * 9;
+        ctx.save();
+        ctx.translate(b.x, b.y);
+        ctx.rotate(ang);
+        const cone = ctx.createLinearGradient(0, 0, 80, 0);
+        cone.addColorStop(0, 'rgba(230, 57, 70, 0.65)');
+        cone.addColorStop(1, 'rgba(230, 57, 70, 0)');
+        ctx.fillStyle = cone;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, 82, -0.35, 0.35);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+
+        ctx.fillStyle = PALETTE.shredRed;
+        ctx.strokeStyle = PALETTE.ink;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    // 5. Fluorescent ballast power-dip flicker during heavy shredder bogdown!
     if (this.lightDipTimer > 0) {
       const flicker = Math.sin(this.elapsed * 95) > -0.2 ? 0.16 : 0.07;
       ctx.fillStyle = `rgba(12, 14, 18, ${flicker})`;
@@ -1773,6 +3067,7 @@ export class ReturnDeniedEngine {
 
   private renderSwipeTrail(ctx: CanvasRenderingContext2D): void {
     if (this.swipeTrail.length < 2) return;
+    const inTheZone = this.combo >= 10;
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -1780,14 +3075,16 @@ export class ReturnDeniedEngine {
       const p0 = this.swipeTrail[i - 1];
       const p1 = this.swipeTrail[i];
       const t = Math.max(0, p1.life / 0.18);
-      ctx.strokeStyle = PALETTE.ink;
-      ctx.lineWidth = 3 + t * 9;
+      ctx.strokeStyle = inTheZone ? PALETTE.hazardYellow : PALETTE.ink;
+      ctx.lineWidth = (inTheZone ? 5 : 3) + t * 9;
       ctx.beginPath();
       ctx.moveTo(p0.x, p0.y);
       ctx.lineTo(p1.x, p1.y);
       ctx.stroke();
 
-      ctx.strokeStyle = `rgba(186, 230, 253, ${t.toFixed(3)})`;
+      ctx.strokeStyle = inTheZone
+        ? `rgba(254, 240, 138, ${t.toFixed(3)})`
+        : `rgba(186, 230, 253, ${t.toFixed(3)})`;
       ctx.lineWidth = 1.5 + t * 5.5;
       ctx.beginPath();
       ctx.moveTo(p0.x, p0.y);
@@ -1820,14 +3117,71 @@ export class ReturnDeniedEngine {
     };
   }
 
+  private popBubbleWrap(body: DeskBody): void {
+    if (body.bubblePops >= 8) return;
+    const isBubbleTarget =
+      (body.state === 'revealed' && body.spec.quirk === 'bubble_wrap') ||
+      (body.state === 'sealed' && body.rarity !== 'standard');
+    if (!isBubbleTarget) return;
+
+    body.bubblePops += 1;
+    this.shiftEarnings += 2;
+    this.save = { ...this.save, cash: this.save.cash + 2 };
+    persistSaveData(this.save);
+    this.sound.playBubblePop();
+    this.vfx.spawnDustPuff(body.x, body.y, ['#E0F2FE', '#FFFFFF'], 4);
+    this.vfx.spawnCallout('+$2', body.x + (Math.random() - 0.5) * 26, body.y - 24, '#BAE6FD', {
+      fontSize: 16,
+      maxLife: 0.55,
+    });
+  }
+
+  private handleTrophyShelfTap(worldX: number): boolean {
+    const trophies = this.save.trophies;
+    if (trophies.length === 0) return false;
+    const slotW = 42;
+    const totalW = trophies.length * slotW;
+    const startX = Math.max(24, (WORLD_WIDTH - totalW) * 0.5) + slotW * 0.5;
+    let bestId: string | null = null;
+    let bestDist = 28;
+    for (let i = 0; i < trophies.length; i++) {
+      const cx = startX + i * slotW;
+      const d = Math.abs(worldX - cx);
+      if (d < bestDist) {
+        bestDist = d;
+        bestId = trophies[i];
+      }
+    }
+    if (!bestId) return false;
+    this.trophyBounce[bestId] = 1;
+    const spec = ITEM_BY_ID[bestId];
+    if (bestId === 'porcelain_doll') {
+      this.dollEyeFlashTimer = 1.6;
+      this.sound.playCursedHum();
+    } else if (spec) {
+      this.sound.playQuirk(spec.quirk);
+    }
+    this.vfx.spawnCallout(spec?.name ?? 'TROPHY', worldX, 52, PALETTE.hazardYellow, {
+      fontSize: 16,
+      maxLife: 0.65,
+    });
+    return true;
+  }
+
   private handlePointerDown = (e: PointerEvent): void => {
     if (this.phase !== 'PLAYING') return;
     this.sound.unlock();
     if (this.activePointerId !== null) return;
 
+    const pos = this.clientToWorld(e.clientX, e.clientY);
+
+    // Interactive Confiscated Trophy Shelf along top 34px steel bar
+    if (pos.y <= 38 && this.handleTrophyShelfTap(pos.x)) {
+      return;
+    }
+
     this.activePointerId = e.pointerId;
     this.canvas.setPointerCapture(e.pointerId);
-    const pos = this.clientToWorld(e.clientX, e.clientY);
     const pad = e.pointerType === 'touch' ? PHYSICS.touchHitPadding : 6;
     const hit = this.world.findBodyAt(pos.x, pos.y, pad);
 
@@ -1841,8 +3195,10 @@ export class ReturnDeniedEngine {
 
       if (hit.state === 'revealed') {
         if (hit.spec.quirk === 'rubber_chicken') this.sound.playQuirk('rubber_chicken');
-        else if (hit.spec.quirk === 'bubble_wrap') this.sound.playQuirk('bubble_wrap');
+        else if (hit.spec.quirk === 'bubble_wrap') this.popBubbleWrap(hit);
         else if (hit.spec.quirk === 'cat_heavy_friction') this.sound.playQuirk('cat_heavy_friction');
+      } else if (hit.rarity !== 'standard') {
+        this.popBubbleWrap(hit);
       }
       this.emitHud();
     } else {
@@ -1863,6 +3219,8 @@ export class ReturnDeniedEngine {
       if (hit && hit.state === 'sealed') {
         const angle = prev ? Math.atan2(pos.y - prev.y, pos.x - prev.x) : -0.35;
         this.sliceBody(hit, angle);
+      } else if (hit && hit.state === 'revealed' && hit.spec.quirk === 'bubble_wrap') {
+        this.popBubbleWrap(hit);
       }
     } else if (this.world.getGrabbedBody()) {
       this.world.moveGrab(pos.x, pos.y, now);
@@ -1937,13 +3295,15 @@ export class ReturnDeniedEngine {
   }
 
   private emitHud(): void {
-    // Keep dynamic studio BGM in sync with game phase and combo energy
+    // Keep dynamic studio BGM in sync with game phase, Black Friday Frenzy & combo energy
     const bgmMode =
-      this.phase === 'PLAYING'
-        ? 'playing'
-        : this.phase === 'TITLE_MENU'
-          ? 'idle'
-          : 'ducked';
+      this.phase === 'PLAYING' && this.frenzy.active
+        ? 'frenzy'
+        : this.phase === 'PLAYING'
+          ? 'playing'
+          : this.phase === 'TITLE_MENU'
+            ? 'idle'
+            : 'ducked';
     this.sound.setBgmMode(bgmMode, this.combo);
 
     this.onHudUpdate({
@@ -1960,6 +3320,19 @@ export class ReturnDeniedEngine {
       strikes: this.strikes,
       maxStrikes: MAX_STRIKES,
       shredHeat: this.shredHeat,
+      frenzyGauge: this.frenzy.gauge,
+      frenzyActive: this.frenzy.active,
+      frenzyTimeRemaining: this.frenzy.timeRemaining,
+      activePerks: { ...this.activePerks },
+      perkDraftOptions: this.perkDraftOptions,
+      activeBribe: this.bribeCtrl.activeOffer,
+      shredderLocked: this.bribeCtrl.isShredderLocked(),
+      shredderLockRemaining: this.bribeCtrl.shredderLockTimer,
+      quests: this.questTracker.quests.map((q) => ({ ...q })),
+      inTheZone: this.combo >= 10,
+      overflowTimer: this.overflowTimer,
+      bellHeat: this.bellHeat,
+      corporateRankLevel: getCorporateRank(this.save.lifetimeShreddedValue).current.level,
       activeItem: this.getInspectedInfo(),
       pendingVip: this.pendingVip,
       receipt: this.receipt,

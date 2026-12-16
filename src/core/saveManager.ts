@@ -21,11 +21,14 @@ export interface SaveData {
   totalProcessed: number;
   totalScamsShredded: number;
   totalLegitRefunded: number;
+  lifetimeShreddedValue: number;
   bestCombo: number;
   muted: boolean;
   bgmMuted: boolean;
   upgrades: Record<UpgradeId, number>;
   discoveredItems: string[];
+  goldCollection: string[];
+  trophies: string[];
   vipHistory: Record<string, 'refund' | 'shred'>;
 }
 
@@ -33,7 +36,7 @@ const STORAGE_KEY = 'return_denied_save_v1';
 
 export function createDefaultSave(): SaveData {
   return {
-    version: 1,
+    version: 2,
     cash: 0,
     shiftNumber: 1,
     bestDailyScore: 0,
@@ -41,6 +44,7 @@ export function createDefaultSave(): SaveData {
     totalProcessed: 0,
     totalScamsShredded: 0,
     totalLegitRefunded: 0,
+    lifetimeShreddedValue: 0,
     bestCombo: 0,
     muted: false,
     bgmMuted: false,
@@ -53,6 +57,8 @@ export function createDefaultSave(): SaveData {
       shredder_overdrive: 0,
     },
     discoveredItems: [],
+    goldCollection: [],
+    trophies: [],
     vipHistory: {},
   };
 }
@@ -73,6 +79,10 @@ export function loadSaveData(): SaveData {
       discoveredItems: Array.isArray(parsed.discoveredItems)
         ? parsed.discoveredItems
         : [],
+      goldCollection: Array.isArray(parsed.goldCollection)
+        ? parsed.goldCollection
+        : [],
+      trophies: Array.isArray(parsed.trophies) ? parsed.trophies : [],
       vipHistory: parsed.vipHistory ?? {},
     };
   } catch {
@@ -122,6 +132,10 @@ export function importSaveCode(code: string): SaveData | null {
       discoveredItems: Array.isArray(parsed.discoveredItems)
         ? parsed.discoveredItems
         : [],
+      goldCollection: Array.isArray(parsed.goldCollection)
+        ? parsed.goldCollection
+        : [],
+      trophies: Array.isArray(parsed.trophies) ? parsed.trophies : [],
       vipHistory: parsed.vipHistory ?? {},
     };
     persistSaveData(merged);

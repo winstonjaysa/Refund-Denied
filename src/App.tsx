@@ -3,9 +3,12 @@ import { Volume2, VolumeX, Music, Pause, Play, ClipboardList, HelpCircle } from 
 import { type SpriteAtlas, loadSpriteAtlas } from './assets/spriteAtlasLoader';
 import { SoundDirector } from './audio/soundDirector';
 import { AnimatedItemCardVisual } from './components/AnimatedItemCardVisual';
+import { BribeEnvelopeOverlay } from './components/BribeEnvelopeOverlay';
 import { ClipboardPanel } from './components/ClipboardPanel';
 import { DiegeticLcd } from './components/DiegeticLcd';
+import { ShiftQuestsTab } from './components/ShiftQuestsTab';
 import { StampControls } from './components/StampControls';
+import { StickyNoteDraftOverlay } from './components/StickyNoteDraftOverlay';
 import { ThermalReceiptModal } from './components/ThermalReceiptModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { VipDilemmaModal } from './components/VipDilemmaModal';
@@ -365,6 +368,18 @@ export default function App() {
               </div>
             )}
           </div>
+
+          {/* Diegetic Pinned Shift Quests & Active Perks Tab */}
+          {hud && hud.phase !== 'TITLE_MENU' && (
+            <ShiftQuestsTab
+              quests={hud.quests}
+              activePerks={hud.activePerks}
+              frenzyGauge={hud.frenzyGauge}
+              frenzyActive={hud.frenzyActive}
+              frenzyTimeRemaining={hud.frenzyTimeRemaining}
+              inTheZone={hud.inTheZone}
+            />
+          )}
         </div>
 
         {/* Bottom Left Utility Switches */}
@@ -468,6 +483,24 @@ export default function App() {
             </div>
           )}
 
+          {/* Shady Bribe Envelope Push-Your-Luck Overlay */}
+          {hud && hud.phase === 'PLAYING' && hud.activeBribe && (
+            <BribeEnvelopeOverlay
+              offer={hud.activeBribe}
+              onAccept={() => engineRef.current?.acceptActiveBribe()}
+              onSlice={() => engineRef.current?.sliceActiveBribe()}
+            />
+          )}
+
+          {/* 3-Sticky-Note Roguelite Shift Perk Draft */}
+          {hud && hud.phase === 'PERK_DRAFT' && hud.perkDraftOptions.length > 0 && (
+            <StickyNoteDraftOverlay
+              options={hud.perkDraftOptions}
+              activePerks={hud.activePerks}
+              onPick={(perkId) => engineRef.current?.pickShiftPerk(perkId)}
+            />
+          )}
+
           {/* Desktop Bottom Overlay Stamps (left Return Slip Inspector already displays the active item cleanly!) */}
           {hud && hud.phase !== 'TITLE_MENU' && (
             <div className="hidden lg:block pointer-events-none absolute bottom-2 inset-x-2 z-20">
@@ -476,6 +509,9 @@ export default function App() {
                   atlas={atlas}
                   disabled={!isPlaying}
                   highlight={stampHighlight}
+                  bellHeat={hud.bellHeat}
+                  shredderLocked={hud.shredderLocked}
+                  goldStamps={hud.corporateRankLevel >= 7}
                   onRefund={() => engineRef.current?.stampVerdict('refund')}
                   onShred={() => engineRef.current?.stampVerdict('shred')}
                   onBell={() => engineRef.current?.ringServiceBell()}
@@ -563,10 +599,25 @@ export default function App() {
               </div>
             )}
 
+          {hud.phase === 'PLAYING' && hud.quests.length > 0 && (
+            <ShiftQuestsTab
+              quests={hud.quests}
+              activePerks={hud.activePerks}
+              frenzyGauge={hud.frenzyGauge}
+              frenzyActive={hud.frenzyActive}
+              frenzyTimeRemaining={hud.frenzyTimeRemaining}
+              inTheZone={hud.inTheZone}
+              compact
+            />
+          )}
+
           <StampControls
             atlas={atlas}
             disabled={!isPlaying}
             highlight={stampHighlight}
+            bellHeat={hud.bellHeat}
+            shredderLocked={hud.shredderLocked}
+            goldStamps={hud.corporateRankLevel >= 7}
             onRefund={() => engineRef.current?.stampVerdict('refund')}
             onShred={() => engineRef.current?.stampVerdict('shred')}
             onBell={() => engineRef.current?.ringServiceBell()}

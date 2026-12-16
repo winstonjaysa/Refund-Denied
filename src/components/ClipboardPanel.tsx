@@ -8,6 +8,7 @@ import {
   exportSaveCode,
   importSaveCode,
 } from '../core/saveManager';
+import { getCorporateRank } from '../data/corporateLadder';
 import { ITEM_CATALOG, REVEALABLE_ITEMS, type ReturnItemSpec } from '../data/itemCatalog';
 import { UPGRADES_CATALOG, getUpgradeCost } from '../data/upgradesCatalog';
 import { AnimatedItemCardVisual } from './AnimatedItemCardVisual';
@@ -42,7 +43,9 @@ export const ClipboardPanel: React.FC<ClipboardPanelProps> = ({
   const [customExcuse, setCustomExcuse] = useState('"Arrived slightly haunted. Full refund please."');
 
   const discoveredSet = new Set(save.discoveredItems);
+  const goldSet = new Set(save.goldCollection ?? []);
   const discoveredCount = REVEALABLE_ITEMS.filter((i) => discoveredSet.has(i.id)).length;
+  const corporate = getCorporateRank(save.lifetimeShreddedValue ?? 0);
 
   const handleCopySave = async () => {
     const code = exportSaveCode(save);
@@ -133,6 +136,38 @@ export const ClipboardPanel: React.FC<ClipboardPanelProps> = ({
         <div className="flex-1 min-h-0 overflow-y-auto clipboard-scroll p-3 space-y-2.5">
           {tab === 'upgrades' && (
             <>
+              {/* Corporate Promotion Ladder Progress Card */}
+              <div className="p-2.5 rounded-lg bg-[#2B2E33] text-[#F3EED9] border-2 border-[#1E1B18] space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-receipt text-[9px] font-extrabold tracking-widest text-[#F5B700]">
+                    RANK {corporate.current.level}/7 · CORPORATE LADDER
+                  </span>
+                  <span className="font-receipt text-[10px] font-bold text-[#F3EED9]/80">
+                    ${(save.lifetimeShreddedValue ?? 0).toLocaleString()} SHREDDED
+                  </span>
+                </div>
+                <div className="font-stamp text-base tracking-wide leading-tight">
+                  {corporate.current.title}
+                </div>
+                <div className="font-receipt text-[10px] text-[#86EFAC]">
+                  DESK UNLOCK: {corporate.current.perkSummary}
+                </div>
+                <div className="h-2 w-full bg-[#14161A] rounded-xs overflow-hidden border border-[#F3EED9]/30">
+                  <div
+                    className="h-full bg-[#F5B700] transition-all duration-300"
+                    style={{ width: `${Math.round(corporate.progress * 100)}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between font-receipt text-[9px] text-[#F3EED9]/70">
+                  <span>
+                    {corporate.next
+                      ? `NEXT: ${corporate.next.title} ($${corporate.next.threshold.toLocaleString()})`
+                      : 'MAX CORPORATE RANK ACHIEVED'}
+                  </span>
+                  <span>{Math.round(corporate.progress * 100)}%</span>
+                </div>
+              </div>
+
               <div className="flex items-center justify-between font-receipt text-[11px] font-bold text-[#1E1B18]/75 border-b border-dashed border-[#1E1B18]/30 pb-1.5">
                 <span>DESK HARDWARE UPGRADES</span>
                 <span>CASH: ${save.cash.toLocaleString()}</span>
@@ -202,8 +237,8 @@ export const ClipboardPanel: React.FC<ClipboardPanelProps> = ({
           {tab === 'dex' && (
             <>
               <div className="flex items-center justify-between font-receipt text-[11px] font-bold text-[#1E1B18]/75 border-b border-dashed border-[#1E1B18]/30 pb-1.5">
-                <span>64-ITEM CATALOG</span>
                 <span>FOUND {discoveredCount}/{REVEALABLE_ITEMS.length}</span>
+                <span className="text-[#B45309]">GOLD LEGENDS {goldSet.size}/{REVEALABLE_ITEMS.length}</span>
               </div>
 
               {selectedItem && (
@@ -215,10 +250,17 @@ export const ClipboardPanel: React.FC<ClipboardPanelProps> = ({
                     silhouetted={!(discoveredSet.has(selectedItem.id) || selectedItem.category === 'box')}
                   />
                   <div className="min-w-0 text-xs">
-                    <div className="font-bold truncate">
-                      {discoveredSet.has(selectedItem.id) || selectedItem.category === 'box'
-                        ? selectedItem.name
-                        : 'Undiscovered Return'}
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-bold truncate">
+                        {discoveredSet.has(selectedItem.id) || selectedItem.category === 'box'
+                          ? selectedItem.name
+                          : 'Undiscovered Return'}
+                      </span>
+                      {goldSet.has(selectedItem.id) && (
+                        <span className="shrink-0 px-1 py-0.5 bg-[#F5B700] text-[#1E1B18] border border-[#1E1B18] font-receipt text-[8px] font-extrabold">
+                          GOLD
+                        </span>
+                      )}
                     </div>
                     <div className="font-receipt text-[10px] font-bold text-[#1E1B18]/75 mt-0.5">
                       {selectedItem.verdict === 'refund' ? 'REFUND (LEFT)' : 'SHRED (RIGHT)'} ·{' '}
@@ -236,16 +278,19 @@ export const ClipboardPanel: React.FC<ClipboardPanelProps> = ({
               <div className="grid grid-cols-4 gap-1.5">
                 {ITEM_CATALOG.map((item) => {
                   const seen = discoveredSet.has(item.id) || item.category === 'box';
+                  const isGold = goldSet.has(item.id);
                   const active = selectedItem?.id === item.id;
                   return (
                     <button
                       key={item.id}
                       type="button"
                       onClick={() => setSelectedItem(item)}
-                      className={`aspect-square p-1 rounded border-2 flex items-center justify-center cursor-pointer transition-transform hover:scale-105 ${
+                      className={`relative aspect-square p-1 rounded border-2 flex items-center justify-center cursor-pointer transition-transform hover:scale-105 ${
                         active
                           ? 'border-[#E63946] bg-[#FFF8E0]'
-                          : 'border-[#1E1B18]/50 bg-[#EAE3CA]'
+                          : isGold
+                            ? 'border-[#D97706] bg-[#FEF08A]'
+                            : 'border-[#1E1B18]/50 bg-[#EAE3CA]'
                       }`}
                       title={seen ? item.name : 'Undiscovered'}
                     >
