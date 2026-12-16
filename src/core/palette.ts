@@ -1,0 +1,18 @@
+export const PALETTE = {
+  ink: '#1E1B18',
+  steelMid: '#464C54',
+  steelDark: '#2B2E33',
+  steelDeep: '#1E2125',
+  cardboard: '#C89B67',
+  paper: '#F3EED9',
+  refundGreen: '#22C55E',
+  refundGlow: '#4ADE80',
+  shredRed: '#E63946',
+  hazardYellow: '#F5B700',
+  xrayCyan: '#38BDF8',
+  shadowTint: '#14161A',
+  lcdBg: '#8E9E79',
+  lcdDark: '#1F281A',
+  brassGold: '#D4A843',
+  woodDark: '#6A442C',
+} as const;

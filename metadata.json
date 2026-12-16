@@ -1,0 +1,6 @@
+{
+  "name": "RETURN DENIED",
+  "description": "A tactile physics-incremental retail returns chaos game with 64 comic items, rigid-body flicking, X-ray inspection, contraption upgrades, VIP dilemmas, and thermal receipt printing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
